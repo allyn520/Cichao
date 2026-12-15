@@ -1243,7 +1243,7 @@ const STOP = new Set(('the a an and or of to in on at for with from by as is are
 const DEFAULT_LOOK = { skin:'paper', accentColor:'vermilion', wordFont:'serif', fontScale:'md', motion:'flip', radius:'soft', home:'leap' };
 const DEFAULT_STATE = {
   version: 2,
-  settings: { dailyNew: 60, accent: 'us', autoSpeak: true, reviewStyle: 'card', mixReview: false, speechSource: 'auto', voiceURI: '', look: Object.assign({}, DEFAULT_LOOK) },
+  settings: { dailyNew: 60, dailyReviewCap: 120, accent: 'us', autoSpeak: true, reviewStyle: 'card', mixReview: false, speechSource: 'auto', voiceURI: '', look: Object.assign({}, DEFAULT_LOOK) },
   progress: {}, stats: {}, custom: [], mnemonics: {}, contexts: {}, lookups: {}, goal: null, planStart: null, wrongToday: null
 };
 
@@ -1314,6 +1314,7 @@ function sanitizeState(raw){
   const s = isObj(raw.settings) ? raw.settings : {};
   const st = out.settings;
   st.dailyNew = Math.round(Math.min(200, Math.max(10, num(Number(s.dailyNew), 60))));
+  st.dailyReviewCap = Math.round(Math.min(500, Math.max(0, num(Number(s.dailyReviewCap), 120))));
   st.accent = s.accent === 'uk' ? 'uk' : 'us';
   st.autoSpeak = s.autoSpeak !== false;
   st.reviewStyle = pick(s.reviewStyle, ['card','en2cn','cn2en','listen','spell'], 'card');
@@ -1922,16 +1923,26 @@ function renderGoalPlanPanel(day){
 function selfAssess(id, level){
   const p = state.progress[id];
   if(!p) return;
+  /* 与 rate() 共用同一条曲线，避免翻卡和测验两套算法互相覆盖：
+     首答 1 天 → 第二次 3 天 → 之后按 ease 递增，ease 真正参与运算 */
+  const ease = Math.min(2.8, Math.max(1.3, p.ease || 2.5));
+  const prev = p.int || 1;
   if(level === 'again'){
-    p.int = 1; p.reps = 0; p.st = 1;
-    p.ease = Math.max(1.3, (p.ease || 2.5) - 0.15);
+    p.reps = 0; p.int = 1; p.st = 1;
+    p.lapses = (p.lapses || 0) + 1;
+    p.ease = Math.max(1.3, ease - 0.2);
   }else if(level === 'hard'){
-    p.int = 2; p.st = 1;
-    p.ease = Math.max(1.3, (p.ease || 2.5) - 0.05);
-  }else{
-    p.int = Math.min(180, Math.max(6, Math.round((p.int || 3) * 1.7)));
+    p.reps = (p.reps || 0) + 1;
+    p.int = p.reps <= 1 ? 1 : Math.max(1, Math.min(180, Math.round(prev * 1.2)));
+    p.ease = Math.max(1.3, ease - 0.06);
     p.st = p.int >= 21 ? 2 : 1;
-    p.ease = Math.min(2.8, (p.ease || 2.5) + 0.05);
+  }else{
+    p.reps = (p.reps || 0) + 1;
+    if(p.reps === 1) p.int = 1;
+    else if(p.reps === 2) p.int = 3;
+    else p.int = Math.max(1, Math.min(180, Math.round(prev * ease)));
+    p.ease = Math.min(2.8, ease + 0.1);
+    p.st = p.int >= 21 ? 2 : 1;
   }
   p.self = level;
   p.due = addDays(todayKey(), p.int);
@@ -1942,9 +1953,8 @@ function selfAssess(id, level){
   });
   const tip = $('#assess-tip');
   if(tip){
-    tip.textContent = level === 'again' ? '已安排：明天再复习'
-      : level === 'hard' ? `已安排：${p.int} 天后复习`
-      : `已安排：${p.int} 天后复习，间隔拉长`;
+    tip.textContent = p.int <= 1 ? '已安排：明天再复习'
+      : `已安排：${p.int} 天后复习` + (level === 'good' ? '，间隔拉长' : '');
   }
   if(currentView === 'library') renderLibrary();
 }
@@ -2004,6 +2014,16 @@ function startSession(mode, opts = {}){
     let pool = dueCards();
     if(opts.deck && opts.deck !== 'all') pool = pool.filter(c => c.deck === opts.deck);
     if(!pool.length){ toast('复习已经清空啦，去学点新词吧'); return; }
+    /* 每日复习闸门：积压再多也不会一次砸下来，避免断更后直接弃疗 */
+    const cap = state.settings.dailyReviewCap;
+    if(cap > 0 && !opts.allowExtra){
+      const left = cap - (todayStats().review || 0);
+      if(left <= 0){ toast(`今天的复习量（${cap} 个）已经完成，明天再继续`); return; }
+      if(pool.length > left){
+        pool = pool.slice(0, left);
+        toast(`今天还剩 ${left} 个复习额度，先过这一批`);
+      }
+    }
     const style = state.settings.reviewStyle;
     session = {
       mode:'review', queue:pool.slice(0, opts.limit || 30), idx:0, correct:0, wrong:0, wrongCards:[],
@@ -3532,6 +3552,10 @@ function renderSettings(){
         <button class="btn ghost sm" data-act="goal">${state.goal ? '调整' : '定制'}</button>
       </div>
       <div class="setting-row">
+        <div class="setting-info"><b>每日复习上限</b><span>到期的旧词再多，一天也只过这么多。断更几天回来不会被一堆复习砸垮。</span></div>
+        ${segHTML('dailyReviewCap', [[60,'60'],[120,'120'],[200,'200'],[0,'不限']], s.dailyReviewCap)}
+      </div>
+      <div class="setting-row">
         <div class="setting-info"><b>发音口音</b><span>单词和例句用浏览器自带语音朗读，可离线。</span></div>
         ${segHTML('accent', [['us','美音'],['uk','英音']], s.accent)}
       </div>
@@ -3605,6 +3629,7 @@ function renderSettings(){
 
 function setSetting(key, value){
   if(key === 'dailyNew') value = Math.round(Math.min(200, Math.max(10, Number(value) || 60)));
+  if(key === 'dailyReviewCap') value = Math.round(Math.min(500, Math.max(0, Number(value) || 0)));
   if(key === 'accent') value = value === 'uk' ? 'uk' : 'us';
   if(key === 'autoSpeak') value = !!value;
   if(key === 'mixReview') value = !!value;
