@@ -1,0 +1,18 @@
+# 构建缓存（有道抓取结果，约 520KB，不入库）
+_build/dict_cache.json
+
+# 旧版成品存档
+_build/backup/
+
+# 本机学习进度备份
+backup.json
+
+# 本机运行记录、任务日志、调试产物
+.workbuddy/
+_upload/
+
+# 系统与压缩包
+.DS_Store
+Thumbs.db
+desktop.ini
+*.zip
