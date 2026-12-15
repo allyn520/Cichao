@@ -1,0 +1,133 @@
+      <!-- ================= 今日 ================= -->
+      <section class="view active" id="view-home">
+        <div class="content">
+          <div id="hero-slot"></div>
+          <div id="goal-slot"></div>
+          <div class="mini-stats" id="home-stats"></div>
+
+          <div class="section-head">
+            <div><h2>书架</h2><p>每本书是一个词库，书脊下方亮起的部分是已经学过的词。</p></div>
+            <button class="link-btn" data-view="library">全部词条 →</button>
+          </div>
+          <div id="deck-grid"></div>
+
+          <div class="home-two">
+            <div class="panel" id="heat-panel"></div>
+            <div class="panel" id="plan-panel"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= 词库 ================= -->
+      <section class="view" id="view-library">
+        <div class="content">
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="拖入文档导入生词">
+            <div class="dropzone-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 16V4.5"/><path d="m7.5 9 4.5-4.5L16.5 9"/><path d="M4.5 15.5v3A2.5 2.5 0 0 0 7 21h10a2.5 2.5 0 0 0 2.5-2.5v-3"/></svg>
+            </div>
+            <div class="dropzone-text">
+              <b>把文档拖进来，自动提取生词</b>
+              <span>支持 PDF / Word / TXT / CSV / Markdown。已在词库里的词自动跳过，新词进入「我的导入」。</span>
+            </div>
+            <button class="btn ghost sm" id="pick-file">选择文件</button>
+            <input type="file" id="file-input" accept=".pdf,.docx,.txt,.md,.csv,.json" multiple hidden>
+          </div>
+
+          <div class="lib-toolbar">
+            <div class="search-wrap">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="10.8" cy="10.8" r="6.6"/><path d="m15.6 15.6 4.4 4.4"/></svg>
+              <input class="search-input" id="lib-search" placeholder="搜索单词、释义或搭配…" autocomplete="off">
+            </div>
+            <button class="btn ghost sm" id="lib-export">导出备份</button>
+            <button class="btn ghost sm" id="lib-paste">粘贴文本</button>
+            <button class="btn ghost sm" id="lib-read">阅读摘句</button>
+          </div>
+
+          <div class="chip-row" id="lib-chips"></div>
+          <div class="lib-letter-row" id="lib-letters"></div>
+          <div class="lib-tool-row">
+            <div class="lib-sort" id="lib-sort">
+              <button data-sort="az">A–Z</button>
+              <button data-sort="new">未学优先</button>
+              <button data-sort="wrong">错题优先</button>
+              <button data-sort="mastered">已掌握优先</button>
+            </div>
+            <button class="btn soft sm lib-study-btn" id="lib-study-filtered">学习筛选结果</button>
+          </div>
+          <div class="list-head">
+            <span id="lib-summary"></span>
+            <span class="tiny">点击词条查看音标、变形与例句</span>
+          </div>
+          <div class="lib-grid" id="lib-list"></div>
+          <div class="load-more-wrap"><button class="btn ghost" id="lib-more" style="display:none">加载更多</button></div>
+        </div>
+      </section>
+
+      <!-- ================= 阅读摘句 ================= -->
+      <section class="view" id="view-reader">
+        <div class="content narrow">
+          <div class="reader-intro">
+            <h2>读一段，把生词连同原句一起带走</h2>
+            <p>粘贴一段英文，点任意单词就能连同它所在的句子加入复习。下次先看挖空的句子回忆，再翻面看单词、释义和片段。</p>
+          </div>
+          <div id="reader-slot"></div>
+        </div>
+      </section>
+
+      <!-- ================= 测验 ================= -->
+      <section class="view" id="view-quiz">
+        <div class="content narrow">
+          <div class="quiz-hero">
+            <div class="orb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 3.5h6"/><path d="M10 3.5v2h4v-2"/><path d="M8 5.5H5.5v15h13v-15H16"/><path d="M8.5 11h7M8.5 14.5h7M8.5 18h4"/></svg></div>
+            <div><h2>换一种方式检验记忆</h2><p id="quiz-learned">从已学词里随机抽题，答错自动进入错题本。</p></div>
+          </div>
+
+          <div class="config-card">
+            <div class="config-row">
+              <div class="cfg-label"><b>题型</b><span>建议交替练习，避免只记住位置</span></div>
+              <div class="seg" id="quiz-mode">
+                <button data-mode="en2cn" class="active">看词选义</button>
+                <button data-mode="cn2en">看义选词</button>
+                <button data-mode="listen">听音辨词</button>
+                <button data-mode="spell">拼写</button>
+              </div>
+            </div>
+            <div class="config-row">
+              <div class="cfg-label"><b>题量</b><span>一组 10–30 题，几分钟就能完成</span></div>
+              <div class="seg" id="quiz-count">
+                <button data-count="10">10 题</button>
+                <button data-count="20" class="active">20 题</button>
+                <button data-count="30">30 题</button>
+              </div>
+            </div>
+            <div class="config-row">
+              <div class="cfg-label"><b>范围</b><span>已学过的词，含我的导入</span></div>
+              <div class="seg"><button class="active" disabled>全部已学</button></div>
+            </div>
+          </div>
+          <div class="quiz-start-wrap"><button class="btn primary lg block" id="quiz-start">开始测验</button></div>
+          <div class="tip-card"><b>判分规则</b>：答对按「记住」计入复习计划；答错会马上显示正确答案和例句，并进入错题本。拼写题不区分大小写，多词表达只需写出一条。</div>
+        </div>
+      </section>
+
+      <!-- ================= 统计 ================= -->
+      <section class="view" id="view-stats">
+        <div class="content">
+          <div class="stats-grid" id="stats-top"></div>
+          <div id="stats-chart"></div>
+          <div class="stats-two" id="stats-two"></div>
+          <div id="stats-wrong"></div>
+        </div>
+      </section>
+
+      <!-- ================= 设置 ================= -->
+      <section class="view" id="view-settings">
+        <div class="content narrow"><div id="settings-slot"></div></div>
+      </section>
+
+      <!-- ================= 学习（全屏式） ================= -->
+      <section class="view" id="view-study">
+        <div class="content"><div id="study-root"></div></div>
+      </section>
+
+      <input type="file" id="media-input" accept="image/*,audio/*" hidden>
