@@ -3,10 +3,10 @@
         <div class="content">
           <div id="hero-slot"></div>
           <div id="goal-slot"></div>
-          <div class="mini-stats" id="home-stats"></div>
+          <div id="today-ctx-slot"></div>
 
           <div class="section-head">
-            <div><h2>书架</h2><p>每本书是一个词库，书脊下方亮起的部分是已经学过的词。</p></div>
+            <div><h2>书架</h2><p>每本书是一个词库，书脊下方亮起的是已学；学会的词会变成小鸟，停在枝头。</p></div>
             <button class="link-btn" data-view="library">全部词条 →</button>
           </div>
           <div id="deck-grid"></div>
@@ -26,17 +26,19 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 16V4.5"/><path d="m7.5 9 4.5-4.5L16.5 9"/><path d="M4.5 15.5v3A2.5 2.5 0 0 0 7 21h10a2.5 2.5 0 0 0 2.5-2.5v-3"/></svg>
             </div>
             <div class="dropzone-text">
-              <b>把文档拖进来，自动提取生词</b>
+              <b>导入文档，自动提取生词</b>
               <span>支持 PDF / Word / TXT / CSV / Markdown。已在词库里的词自动跳过，新词进入「我的导入」。</span>
             </div>
             <button class="btn ghost sm" id="pick-file">选择文件</button>
             <input type="file" id="file-input" accept=".pdf,.docx,.txt,.md,.csv,.json" multiple hidden>
           </div>
 
+          <div id="lib-pack-slot"></div>
+
           <div class="lib-toolbar">
             <div class="search-wrap">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="10.8" cy="10.8" r="6.6"/><path d="m15.6 15.6 4.4 4.4"/></svg>
-              <input class="search-input" id="lib-search" placeholder="搜索单词、释义或搭配…" autocomplete="off">
+              <input class="search-input" id="lib-search" placeholder="搜索单词、释义或搭配…（按 / 聚焦）" autocomplete="off">
             </div>
             <button class="btn ghost sm" id="lib-export">导出备份</button>
             <button class="btn ghost sm" id="lib-paste">粘贴文本</button>
@@ -56,7 +58,7 @@
           </div>
           <div class="list-head">
             <span id="lib-summary"></span>
-            <span class="tiny">点击词条查看音标、变形与例句</span>
+            <span class="tiny">点击词条看音标、变形与例句 · 「已掌握」= 复习间隔排到 21 天及以上</span>
           </div>
           <div class="lib-grid" id="lib-list"></div>
           <div class="load-more-wrap"><button class="btn ghost" id="lib-more" style="display:none">加载更多</button></div>

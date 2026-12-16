@@ -20,10 +20,20 @@
    单文件、原生 JS、localStorage 持久化
    ============================================================ */
 const DATA = __DATA__;
+const PACK = __PACK__;   /* v2.0：内置的可安装词库包（CET-4 大纲词，ECDICT MIT），未安装时不进入书架/词库 */
 
 /* ---------- 常量 ---------- */
-const APP_NAME = '词巢';                     /* 只用于展示；LS_KEY 与备份里的 app 字段保持 ciyue 以兼容旧数据 */
-const LS_KEY = 'ciyue.cet4.v2';
+const APP_NAME = '词巢';                     /* 只用于展示；备份里的 app 字段保持 ciyue 以兼容旧数据 */
+/* H5：主键改名为 wordnest.v1（旧名「词跃」遗留的 ciyue 键自动迁移）；
+   LS_BAK_KEY 存最近一次完好快照，LS_CORRUPT_KEY 留存解析失败的原文便于排查 */
+const LS_KEY = 'wordnest.v1';
+const LS_LEGACY_KEYS = ['ciyue.cet4.v2', 'ciyue.cet4.v1'];
+const LS_BAK_KEY = 'wordnest.v1.bak';
+const LS_CORRUPT_KEY = 'wordnest.v1.corrupt';
+const APP_VERSION = '2.1';
+const MASTERED_TIP = '复习间隔排到 21 天及以上，就记为「已掌握」';
+let storageWarned = false;
+let lastBackupAt = 0;
 const CIRC = 2 * Math.PI * 52;
 const GROUP_SIZE = 20;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;   /* 不允许以 _ 开头，杜绝 __proto__ 之类的键名 */
@@ -37,8 +47,56 @@ const DECKS = [
   { id:'listening', name:'听力场景词', short:'L', color:'#4c8a8c', desc:'校园、求职、医疗、天气、餐厅' },
   { id:'writing',   name:'写作主题表达', short:'W', color:'#a55f4e', desc:'按文化、科技、环境、经济成套记' },
   { id:'phrase',    name:'高频短语',   short:'P', color:'#666b78', desc:'完形、阅读、写作通用' },
+  { id:'cet4-full', name:'四级大纲词', short:'C4', color:'#3f6f8e', desc:'CET-4 大纲词库包（ECDICT），补齐高频词表之外的大纲词' },
   { id:'mine',      name:'我的导入',   short:'+', color:'#b2955f', desc:'从文档里拖进来的自定义词' }
 ];
+
+/* v2.0：词库包展开。PACK.rows 每一行是 [w, ipa, pos, cn, defs(extra), forms]，
+   id 统一是 c4_ + 纯字母数字（构建脚本已保证唯一，且不和内置 741 条的单词重复） */
+const PACK_FORMS = { p:'过去式', d:'过去分词', i:'现在分词', '3':'第三人称单数', r:'比较级', t:'最高级', s:'复数' };
+let packCacheRows = null, packCacheCards = [];
+function packMeta(){ return (PACK && PACK.meta && PACK.meta.count) ? PACK.meta : null; }
+function packTitle(){ const m = packMeta(); return m ? (m.packName || m.name) : ''; }
+function packInstalled(id){ return !!(state.packs && state.packs[id]); }
+function packCards(){
+  const m = packMeta();
+  if(!m || !packInstalled(m.id)) return [];
+  if(packCacheRows === PACK.rows) return packCacheCards;
+  packCacheCards = (PACK.rows || []).map(r => {
+    const w = String(r[0] || '');
+    const extra = r[4] || '';
+    const fs = r[5] || '';
+    const forms = fs ? fs.split(';').map(x => {
+      const i = x.indexOf('=');
+      if(i <= 0) return null;
+      return [PACK_FORMS[x.slice(0, i)] || x.slice(0, i), x.slice(i + 1)];
+    }).filter(Boolean) : [];
+    return {
+      id: 'c4_' + w.toLowerCase().replace(/[^a-z0-9]/g, ''), type: 'word', w,
+      ipa: r[1] || '', ipaUs: '', pos: r[2] || '', cn: r[3] || '待补充',
+      defs: extra ? String(extra).split('\n') : [], forms, ex: [], note: '',
+      star: false, scene: '', theme: '', deck: m.id, deckName: m.name
+    };
+  });
+  packCacheRows = PACK.rows;
+  return packCacheCards;
+}
+/* 书架上应该出现哪些书：内置 7 本 + 已安装的词库包 + 有内容时的「我的导入」 */
+function visibleDecks(){
+  return DECKS.filter(d => {
+    if(d.id === 'mine') return allCache.some(c => c.deck === 'mine');
+    if(d.id === 'cet4-full') return packInstalled('cet4-full');
+    return true;
+  });
+}
+/* 触屏设备（手机 / 平板）判定：用来把「空格 / ← →」的键盘提示换成触屏文案 */
+function isCoarsePointer(){
+  try{
+    if(window.matchMedia && matchMedia('(pointer: coarse)').matches) return true;
+    if('ontouchstart' in window && navigator.maxTouchPoints > 0) return true;
+  }catch(e){}
+  return false;
+}
 
 const PLAN = [
   { d:1,  task:'动词 1–71',              tip:'40 分钟；只看释义和搭配，出声读', ranges:[{deck:'core-verb',a:0,b:0.34}] },
@@ -76,6 +134,42 @@ const LOOK_KEYS = {
   home: ['leap','classic']
 };
 
+/* N9：README 里的 12 条记忆策略，做成应用内可读的「为什么这么练」 */
+const STRATEGIES = [
+  { t:'先回忆，再看答案', d:'翻卡正面停 3–5 秒，强迫自己想；看过答案再翻回来，比一上来就读释义记得牢。这叫提取练习（testing effect）。' },
+  { t:'间隔重复', d:'应用按简化 SM-2 排期，到期才复习。别在一天里反复刷同一个词，把时间留给新词，让遗忘曲线把它拉回来。' },
+  { t:'三档自判要诚实', d:'模糊就点「有点模糊」：系统会缩短间隔，并在当天再排一次。「有点模糊」单独统计，不算答对，也不拉低正确率——诚实点不吃亏，硬点「记住了」才会让下次见面拖得太晚。' },
+  { t:'交错练习', d:'设置里打开后，每组新词混入两成到期旧词。新旧混排会制造一点辨别困难，但长期记得更稳（interleaving）。' },
+  { t:'精细编码', d:'难词写一条记忆提示：词根拆解、谐音、画面、自己造的句子都行，写完还能随时「改」。越具体，线索引得越准。' },
+  { t:'双重编码', d:'看 + 听 + 读出声。点喇叭听真人发音，跟读一遍，让形、音、义同时留下痕迹。' },
+  { t:'多用输出题型', d:'把复习方式改成拼写或看义选词，比一直翻卡更能暴露漏洞（generation effect）。' },
+  { t:'当天三碰面（3R）', d:'新词组首学 → 当天错词重练（首页入口）→ 次日到期复习。睡前 10 分钟把当天错词过一遍，睡眠会帮着巩固。' },
+  { t:'控制单组规模', d:'20 个一组、每天 2–3 组，比一次灌 60 个更稳；计划天数设得越长，每天越轻松。' },
+  { t:'每周自测', d:'测验页抽 20–30 题，错题自动进错题本，下一轮重点照顾它们。' },
+  { t:'语境记忆', d:'同一个词在句子里出现，比孤零零一列释义更容易被提取。读一段真题文章，点生词挂上原句，复习时先做「句子填空」（encoding specificity）。' },
+  { t:'片段复习', d:'把原文那一屏截下来、把听力里读到它的那一句录下来，翻面时一起看 / 听。场景、语气、上下文同时进入记忆。' }
+];
+let strategyCursor = 0;
+function strategyCardHTML(){
+  const i = ((strategyCursor % STRATEGIES.length) + STRATEGIES.length) % STRATEGIES.length;
+  const it = STRATEGIES[i];
+  return `<div class="strategy-card" id="strategy-card">
+    <div class="sc-eyebrow">为什么这么练</div>
+    <h4>${esc(it.t)}</h4>
+    <p>${esc(it.d)}</p>
+    <div class="sc-foot">
+      <span class="sc-count">${i + 1} / ${STRATEGIES.length} · 记忆策略</span>
+      <button class="flash-link" id="strategy-next">换一条 →</button>
+    </div>
+  </div>`;
+}
+function whyListHTML(){
+  return STRATEGIES.map((it, i) => `<details class="why-item"${i === 0 ? ' open' : ''}>
+    <summary><span class="why-no">${String(i + 1).padStart(2, '0')}</span>${esc(it.t)}</summary>
+    <p>${esc(it.d)}</p>
+  </details>`).join('');
+}
+
 /* CDN 组件固定版本 + SRI 校验：CDN 文件被篡改时拒绝执行 */
 const CDN = {
   pdfjs:     { src:'https://fastly.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js',         sri:'sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e' },
@@ -103,8 +197,8 @@ const STOP = new Set(('the a an and or of to in on at for with from by as is are
 const DEFAULT_LOOK = { skin:'paper', accentColor:'vermilion', wordFont:'serif', fontScale:'md', motion:'flip', radius:'soft', home:'leap' };
 const DEFAULT_STATE = {
   version: 2,
-  settings: { dailyNew: 60, dailyReviewCap: 120, accent: 'us', autoSpeak: true, reviewStyle: 'card', mixReview: false, speechSource: 'auto', voiceURI: '', look: Object.assign({}, DEFAULT_LOOK) },
-  progress: {}, stats: {}, custom: [], mnemonics: {}, contexts: {}, lookups: {}, goal: null, planStart: null, wrongToday: null
+  settings: { dailyNew: 60, dailyReviewCap: 120, accent: 'us', autoSpeak: true, reviewStyle: 'card', mixReview: false, speechSource: 'auto', voiceURI: '', ctxHint: 'l2', onlineLookup: true, look: Object.assign({}, DEFAULT_LOOK) },
+  progress: {}, stats: {}, custom: [], mnemonics: {}, contexts: {}, lookups: {}, goal: null, planStart: null, wrongToday: null, onboarded: false, packs: {}
 };
 
 /* ---------- 数据清洗：从 localStorage / 备份文件读入的数据都先过一遍 ---------- */
@@ -129,6 +223,7 @@ function sanitizeProgress(raw){
       seen: Math.max(0, Math.round(num(p.seen, 0))),
       right: Math.max(0, Math.round(num(p.right, 0))),
       wrong: Math.max(0, Math.round(num(p.wrong, 0))),
+      hazy: Math.max(0, Math.round(num(p.hazy, 0))),
       self: ['again','hard','easy'].includes(p.self) ? p.self : '',
       last: DATE_RE.test(str(p.last)) ? p.last : '',
       due: DATE_RE.test(str(p.due)) ? p.due : ''
@@ -144,7 +239,8 @@ function sanitizeStats(raw){
     const s = raw[k];
     if(!isObj(s)) return;
     out[k] = { new: Math.max(0, Math.round(num(s.new, 0))), review: Math.max(0, Math.round(num(s.review, 0))),
-      right: Math.max(0, Math.round(num(s.right, 0))), wrong: Math.max(0, Math.round(num(s.wrong, 0))), sec: Math.max(0, Math.round(num(s.sec, 0))) };
+      right: Math.max(0, Math.round(num(s.right, 0))), wrong: Math.max(0, Math.round(num(s.wrong, 0))),
+      hazy: Math.max(0, Math.round(num(s.hazy, 0))), sec: Math.max(0, Math.round(num(s.sec, 0))) };
   });
   return out;
 }
@@ -181,6 +277,8 @@ function sanitizeState(raw){
   st.mixReview = !!s.mixReview;
   st.speechSource = pick(s.speechSource, ['auto','tts','online'], 'auto');
   st.voiceURI = str(s.voiceURI, 200);
+  st.ctxHint = pick(s.ctxHint, ['l1','l2','l3'], 'l2');
+  st.onlineLookup = s.onlineLookup !== false;
   const lk = isObj(s.look) ? s.look : {};
   st.look = {
     skin: pick(lk.skin, LOOK_KEYS.skin, s.theme === 'dark' ? 'night' : DEFAULT_LOOK.skin),
@@ -195,6 +293,9 @@ function sanitizeState(raw){
   out.stats = sanitizeStats(raw.stats);
   const usedIds = new Set((DATA.cards || []).map(c => c.id));
   out.custom = Array.isArray(raw.custom) ? raw.custom.map((c, i) => sanitizeCard(c, i, usedIds)).filter(Boolean) : [];
+  /* v2.0：已安装的词库包（只认布尔 true） */
+  out.packs = {};
+  if(isObj(raw.packs)) Object.keys(raw.packs).forEach(k => { if(ID_RE.test(k) && raw.packs[k] === true) out.packs[k] = true; });
   if(isObj(raw.mnemonics)){
     Object.keys(raw.mnemonics).forEach(k => {
       const v = raw.mnemonics[k];
@@ -212,25 +313,63 @@ function sanitizeState(raw){
   out.wrongToday = (isObj(wt) && DATE_RE.test(str(wt.date)) && Array.isArray(wt.ids))
     ? { date: wt.date, ids: wt.ids.filter(x => typeof x === 'string' && ID_RE.test(x)).slice(0, 800) }
     : null;
+  out.onboarded = raw.onboarded === true;
   return out;
 }
-function loadState(){
+/* H5：读一个键并解析，返回 { ok, state } / { missing } / { corrupt } */
+function readStoredState(key){
+  let raw = null;
+  try{ raw = localStorage.getItem(key); }catch(e){ return { missing: true }; }
+  if(!raw) return { missing: true };
   try{
-    const raw = localStorage.getItem(LS_KEY);
-    if(raw){
-      const s = JSON.parse(raw);
-      if(s && isObj(s.settings)) return sanitizeState(s);
+    const s = JSON.parse(raw);
+    if(s && isObj(s.settings)) return { ok: true, state: sanitizeState(s) };
+    return { corrupt: true, raw };
+  }catch(e){
+    return { corrupt: true, raw };
+  }
+}
+function loadState(){
+  const out = { state: JSON.parse(JSON.stringify(DEFAULT_STATE)), notice: '' };
+  try{
+    /* 1) 主键 */
+    let r = readStoredState(LS_KEY);
+    if(r.ok){ out.state = r.state; return out; }
+    if(r.corrupt){
+      /* JSON 损坏：先留存原文，再尝试自动备份 */
+      try{ localStorage.setItem(LS_CORRUPT_KEY, String(r.raw || '').slice(0, 200000)); }catch(e){}
+      const b = readStoredState(LS_BAK_KEY);
+      if(b.ok){ out.state = b.state; out.notice = '上次保存的数据损坏，已从自动备份恢复'; }
+      else out.notice = '上次保存的数据损坏且没有可用备份，已重新开始';
+      return out;
+    }
+    /* 2) 旧键迁移（ciyue.cet4.v2 → wordnest.v1） */
+    for(const k of LS_LEGACY_KEYS){
+      const old = readStoredState(k);
+      if(old.ok){
+        out.state = old.state;
+        /* 旧键 version 为 2，标记已迁移；旧键保留不删，防止用户回退旧版本时丢进度 */
+        out.state.migratedFrom = k;
+        out.notice = '已把旧版学习记录迁移到新存储';
+        try{ localStorage.setItem(LS_KEY, JSON.stringify(out.state)); localStorage.setItem(LS_BAK_KEY, JSON.stringify(out.state)); }catch(e){}
+        return out;
+      }
     }
   }catch(e){}
-  return JSON.parse(JSON.stringify(DEFAULT_STATE));
+  return out;
 }
 
-let state = loadState();
+let bootNotice = '';
+const loadedState = loadState();
+let state = loadedState.state;
+bootNotice = loadedState.notice;
+delete state.migratedFrom;
 let allCache = [];
 let cardMap = new Map();
 let lookup = new Map();
 let deckIndex = new Map();
 let session = null;
+let undoState = null;   /* H4：最近一次翻卡判断的快照，用于撤销误点 */
 let importer = null;
 let currentView = 'home';
 let lib = { q:'', deck:'all', status:'all', letter:'all', sort:'az', limit:60 };
@@ -291,9 +430,41 @@ function uniqueById(arr){
   arr.forEach(c => m.set(c.id, c));
   return Array.from(m.values());
 }
+/* H5：写入主键；成功时限频写一份自动备份；容量不足时先丢查词缓存降级重试；
+   仍然失败只提示一次，页面内存里的 state 继续可用，不打断学习 */
 function save(){
-  try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }
-  catch(e){ toast('本地存储写入失败，请检查浏览器空间'); }
+  const json = JSON.stringify(state);
+  try{
+    localStorage.setItem(LS_KEY, json);
+    const now = Date.now();
+    if(now - lastBackupAt > 30000){
+      lastBackupAt = now;
+      try{ localStorage.setItem(LS_BAK_KEY, json); }catch(e){}
+    }
+    return true;
+  }catch(e){
+    try{
+      if(state.lookups && Object.keys(state.lookups).length){
+        const slim = Object.assign({}, state, { lookups: {} });
+        localStorage.setItem(LS_KEY, JSON.stringify(slim));
+        state.lookups = {};
+        if(!storageWarned){ storageWarned = true; toast('存储空间不足：已清理查词缓存，学习进度已保存'); }
+        return true;
+      }
+      localStorage.setItem(LS_KEY, json);
+      return true;
+    }catch(e2){
+      if(!storageWarned){
+        storageWarned = true;
+        toast('本地存储写入失败（空间不足或被浏览器禁用），进度暂存于当前页面，请尽快导出备份');
+      }
+      return false;
+    }
+  }
+}
+/* 把当前 state 立即写入自动备份（导入备份、重置等关键时刻调用） */
+function saveBackupNow(){
+  try{ localStorage.setItem(LS_BAK_KEY, JSON.stringify(state)); lastBackupAt = Date.now(); }catch(e){}
 }
 function isTyping(e){
   const t = e.target;
@@ -329,6 +500,7 @@ function rebuildIndex(){
     }catch(e){ /* 单条坏数据直接跳过，不影响其他词 */ }
   };
   (DATA.cards || []).forEach(add);
+  packCards().forEach(add);
   (state.custom || []).forEach(add);
 }
 
@@ -336,7 +508,7 @@ function rebuildIndex(){
 function ensureProg(id){
   if(!ID_RE.test(id)) return null;
   if(!Object.prototype.hasOwnProperty.call(state.progress, id) || !isObj(state.progress[id])){
-    state.progress[id] = { st:0, due:'', int:0, ease:2.5, reps:0, lapses:0, seen:0, right:0, wrong:0, last:'' };
+    state.progress[id] = { st:0, due:'', int:0, ease:2.5, reps:0, lapses:0, seen:0, right:0, wrong:0, hazy:0, last:'' };
   }
   return state.progress[id];
 }
@@ -358,7 +530,7 @@ function dueCards(){
 }
 function todayStats(){
   const k = todayKey();
-  return state.stats[k] || { new:0, review:0, right:0, wrong:0, sec:0 };
+  return state.stats[k] || { new:0, review:0, right:0, wrong:0, hazy:0, sec:0 };
 }
 
 /* ---------- 今日错词：当天判「还不认识」的卡，当天就能再练一遍 ---------- */
@@ -382,11 +554,15 @@ function todayWrongCards(){
   return allCache.filter(c => set.has(c.id));
 }
 function todayWrongCount(){ return todayWrongCards().length; }
-function bumpStat(kind, correct){
+/* result: 'right' | 'hazy' | 'wrong'（兼容旧调用 true/false）
+   N3：「有点模糊」单列 hazy，不计入正确率，也不算答错 */
+function bumpStat(kind, result){
   const k = todayKey();
-  const d = state.stats[k] || (state.stats[k] = { new:0, review:0, right:0, wrong:0, sec:0 });
+  const d = state.stats[k] || (state.stats[k] = { new:0, review:0, right:0, wrong:0, hazy:0, sec:0 });
   d[kind] = (d[kind] || 0) + 1;
-  if(correct) d.right = (d.right || 0) + 1;
+  const r = result === true ? 'right' : result === false ? 'wrong' : result;
+  if(r === 'hazy') d.hazy = (d.hazy || 0) + 1;
+  else if(r === 'right') d.right = (d.right || 0) + 1;
   else d.wrong = (d.wrong || 0) + 1;
   if(!state.planStart) state.planStart = k;
   save();
@@ -406,7 +582,9 @@ function rate(id, quality){
     p.ease = Math.max(1.3, (p.ease || 2.5) - 0.2);
     p.st = 1;
   }else{
-    p.right = (p.right || 0) + 1;
+    /* N3：quality === 3（「有点模糊」）走通过曲线，但只记 hazy，不计入 right，正确率只看「记住了」 */
+    if(quality === 3) p.hazy = (p.hazy || 0) + 1;
+    else p.right = (p.right || 0) + 1;
     p.reps = (p.reps || 0) + 1;
     if(p.reps === 1) p.int = 1;
     else if(p.reps === 2) p.int = 3;
@@ -540,22 +718,21 @@ function go(view){
   if(view === 'settings') renderSettings();
 }
 
-/* ---------- 首页 ---------- */
+/* ---------- 首页 ----------
+   体验 1/2/3 + N6/N7/N8：一屏一个主动作（开始学习）、一条细进度、一张今日语境卡。
+   连续天数 / 已学 / 已掌握 / 正确率 这些历史数据只在统计页出现；顶部只留今天进度与计划。 */
 function renderHome(){
   const t = todayStats();
   const dailyGoal = effectiveDailyNew();
   const goal = dailyGoal || state.settings.dailyNew;
   const due = dueCards().length;
-  const streak = calcStreak();
-  const learned = allCache.filter(c => seen(c.id)).length;
-  const mastered = allCache.filter(c => statusOf(c.id) === 'mastered').length;
-  const acc = overallAccuracy();
   const day = planDayNo();
-  const o = { t, dailyGoal, goal, due, streak, learned, mastered, acc, day };
-  o.goalLabel = state.goal ? `目标 ${state.goal.total} 词 · ${fmtDateCN(state.goal.date)} 截止` : `DAY ${day} / ${planTotalDays()}`;
+  const o = { t, dailyGoal, goal, due, day };
+  o.goalLabel = state.goal ? `目标 ${state.goal.total} 词 · ${fmtDateCN(state.goal.date)} 截止` : `词表路线 DAY ${day} / ${planTotalDays()}`;
+  /* N6：首屏标题说「把句子里的词找回来」，数字放次级信息里 */
   o.h1 = dailyGoal === 0 ? '今天的计划已完成，<em>复习</em>巩固一下'
-    : t.new === 0 ? '今天先记住 <em>' + dailyGoal + '</em> 个词'
-    : t.new < dailyGoal ? '再记 <em>' + (dailyGoal - t.new) + '</em> 个，完成今天'
+    : t.new === 0 ? '把句子里的词<em>找回来</em>'
+    : t.new < dailyGoal ? '再找回 <em>' + (dailyGoal - t.new) + '</em> 个句子里的词'
     : '新词已完成，<em>复习</em>让记忆更牢';
   o.allowExtra = dailyGoal === 0 || t.new >= goal;
   o.wrongToday = todayWrongCount();
@@ -563,12 +740,7 @@ function renderHome(){
   $('#hero-slot').innerHTML = state.settings.look.home === 'classic' ? heroClassicHTML(o) : heroLeapHTML(o);
   renderGoalCard();
   $('#goal-edit')?.addEventListener('click', openGoalModal);
-
-  $('#home-stats').innerHTML = `
-    <div class="stat-card"><b>${streak}<small>天</small></b><span>连续学习</span></div>
-    <div class="stat-card"><b>${learned}<small>/ ${allCache.length}</small></b><span>已学词条</span></div>
-    <div class="stat-card"><b>${mastered}<small>个</small></b><span>已掌握</span></div>
-    <div class="stat-card"><b>${acc}<small>%</small></b><span>总正确率</span></div>`;
+  renderTodayCtx();
 
   renderShelf();
   renderHeat();
@@ -579,55 +751,53 @@ function renderHome(){
   const sideTotal = $('#side-total');
   if(sideTotal) sideTotal.textContent = '/' + planTotalDays() + ' 天';
   const chip = $('#side-chip');
-  if(chip) chip.textContent = planFinished() ? '已完成' : (state.goal ? '计划中' : '冲刺中');
+  if(chip) chip.textContent = planFinished() ? '已完成' : (state.goal ? '计划中' : '词表路线');
   const tip = $('#side-tip');
   if(tip) tip.textContent = state.goal
     ? `按 ${planTotalDays()} 天计划推进，共 ${state.goal.total} 词，今天先攻一小批。`
-    : '按 15 天计划推进，今天先攻一小批。';
+    : '按词表 15 天路线推进，今天先攻一小批。';
   const topPlan = $('#top-plan');
   if(topPlan){
-    const label = state.goal ? `${planTotalDays()} 天学习计划` : '15 天冲刺计划';
+    const label = state.goal ? `${planTotalDays()} 天学习计划` : '15 天词表路线';
     topPlan.title = label; topPlan.setAttribute('aria-label', label);
   }
 }
 
-/* 今日一页：日期行 + 一句话 + 刻度词径 */
+/* 今日一页：日期行 + 一句话 + 刻度词径 + 一个主动作 */
 function heroLeapHTML(o){
   const now = new Date();
   const n = o.dailyGoal > 0 ? Math.min(o.dailyGoal, 80) : 0;
   const doneN = n ? Math.min(n, Math.round(o.t.new / o.dailyGoal * n)) : 0;
   const allDone = o.dailyGoal === 0 || o.t.new >= o.dailyGoal;
   let ticks = '';
+  /* v2.1 B3：空位是小蛋，学会的是停在枝头的小鸟，正在学的这只带上下起伏 */
+  const TICK_EGG = '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><ellipse cx="8" cy="9.4" rx="2.7" ry="3.4" fill="none" stroke="var(--line-strong)" stroke-width="1.3"/></svg>';
+  const TICK_BIRD = '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><g fill="currentColor"><path d="M4.5 10.4 1.2 12.8l3.6-.7z"/><ellipse cx="7" cy="9.9" rx="3.8" ry="3.1"/><circle cx="10.8" cy="6.5" r="2.35"/><path d="M12.9 6.6 15.8 6.1 13.2 7.7z"/></g></svg>';
   for(let i=0;i<n;i++){
     const cls = (i < doneN ? 'done' : '') + (!allDone && i === doneN ? ' cur' : '');
-    ticks += `<i class="lp-tick ${cls}"></i>`;
+    ticks += `<i class="lp-tick ${cls}">${i < doneN || (!allDone && i === doneN) ? TICK_BIRD : TICK_EGG}</i>`;
   }
-  const sub = o.due > 0
-    ? `已完成 <b>${o.t.new}</b> 个新词 · <b>${o.due}</b> 个待复习`
-    : `已完成 <b>${o.t.new}</b> 个新词 · 暂无待复习`;
+  /* P3（v2.0）：口径改清楚——「今天已学 N / 目标 个」，下方不再重复「0 / 今日 60」数字块 */
+  const sub = `今天已学 <b>${o.t.new}</b> / <b>${o.dailyGoal === 0 ? '已完成' : o.dailyGoal}</b> 个<span class="ts-sep">·</span>${o.due > 0 ? `待复习 <b>${o.due}</b>` : '暂无待复习'}`;
   return `
     <section class="dayhead">
       <div class="dh-date"><b class="dh-day">${String(now.getDate()).padStart(2,'0')}</b><span class="dh-rest"><i>${now.getMonth()+1} 月</i><i>${weekdayCN(now)}</i></span></div>
       <div class="dh-meta">
-        <span>连续 <b>${o.streak}</b> 天</span>
         <span>${o.goalLabel}</span>
-        <span>已掌握 <b>${o.mastered}</b></span>
       </div>
     </section>
     <section class="today">
       <h1 class="today-title">${o.h1}</h1>
       <p class="today-sub">${sub}</p>
       ${o.wrongToday ? `<button class="retry-strip" data-retry>今天有 <b>${o.wrongToday}</b> 个没记住的词 · 再练一遍 ${ICO.arrow}</button>` : ''}
-      <div class="leappath" role="img" aria-label="今日新词 ${Math.min(o.t.new, o.dailyGoal)} / ${o.dailyGoal}">
+      <div class="leappath" role="img" aria-label="今天已学 ${o.t.new} / ${o.dailyGoal} 个">
         <div class="lp-track">${ticks}${allDone && n ? '<i class="lp-done">✓</i>' : ''}</div>
-        <div class="lp-ends"><span>0</span><span>${o.dailyGoal === 0 ? '计划已完成' : '今日 ' + o.dailyGoal}</span></div>
       </div>
       <div class="today-actions">
-        <button class="btn primary lg" id="btn-new">${o.dailyGoal === 0 || o.t.new >= o.goal ? '继续加练' : '开始学习'} ${ICO.arrow}</button>
+        <button class="btn primary lg" id="btn-new">${o.dailyGoal === 0 || o.t.new >= o.goal ? '继续加练' : (o.t.new > 0 ? '继续学习' : '开始学习')} ${ICO.arrow}</button>
         <button class="btn ghost lg" id="btn-review">复习${o.due ? ' <span class="btn-badge">' + o.due + '</span>' : ''}</button>
-        <span class="today-note">每组 ${GROUP_SIZE} 个 · 空格翻卡 · ← → 判定</span>
+        <span class="today-note"><span class="hint-kbd">每组 ${GROUP_SIZE} 个 · 空格翻卡 · ← → 判定</span><span class="hint-touch">每组 ${GROUP_SIZE} 个 · 点卡片翻面 · 点下方按钮判定</span></span>
       </div>
-      <button class="reader-entry" data-go-reader>读一段短文，把生词连着原句收进复习 ${ICO.arrow}</button>
     </section>`;
 }
 
@@ -639,13 +809,12 @@ function heroClassicHTML(o){
       <div>
         <div class="hero-eyebrow">${weekdayCN()} · ${fmtDateCN(todayKey())} · ${o.goalLabel}</div>
         <h1>${o.h1}</h1>
-        <p class="hero-sub">今日已完成 <b>${o.t.new}</b> 个新词，<b>${o.due}</b> 个词等待复习 · 连续学习 <b>${o.streak}</b> 天</p>
+        <p class="hero-sub">今天已完成 <b>${o.t.new}</b> 个新词，<b>${o.due}</b> 个词等待复习</p>
         <div class="hero-actions">
-          <button class="btn primary lg" id="btn-new">${o.dailyGoal === 0 || o.t.new >= o.goal ? '继续加练' : '开始学习'} ${ICO.arrow}</button>
+          <button class="btn primary lg" id="btn-new">${o.dailyGoal === 0 || o.t.new >= o.goal ? '继续加练' : (o.t.new > 0 ? '继续学习' : '开始学习')} ${ICO.arrow}</button>
           <button class="btn ghost lg" id="btn-review">开始复习 ${o.due ? '<span class="btn-badge">' + o.due + '</span>' : ''}</button>
         </div>
         ${o.wrongToday ? `<button class="retry-strip" data-retry>今天有 <b>${o.wrongToday}</b> 个没记住的词 · 再练一遍 ${ICO.arrow}</button>` : ''}
-        <button class="reader-entry" data-go-reader>读一段短文，把生词连着原句收进复习 ${ICO.arrow}</button>
       </div>
       <div class="hero-ring">
         <div class="ring">
@@ -660,12 +829,77 @@ function heroClassicHTML(o){
     </section>`;
 }
 
-/* 书架：每本「书」是一个词库，底部亮色是已学比例 */
+/* 今日语境卡：读 → 摘 → 回填 的首页一等入口（N7）；「巢」的隐喻落在这里（N8） */
+function todayCtxPick(){
+  const list = allCache;
+  if(!list.length) return null;
+  const dayIdx = Math.abs(daysDiff(todayKey(), '2026-01-01'));
+  const withCtx = list.filter(c => ctxOf(c.id));
+  if(withCtx.length){
+    const c = withCtx[dayIdx % withCtx.length];
+    const ctx = ctxOf(c.id);
+    return { card:c, s:ctx.s, src:ctx.src || '我的原句', own:true };
+  }
+  const withEx = list.filter(c => c.ex && c.ex[0] && c.ex[0].en && ctxWordRe(c.w) && ctxWordRe(c.w).test(c.ex[0].en));
+  if(!withEx.length) return null;
+  const c = withEx[dayIdx % withEx.length];
+  return { card:c, s:c.ex[0].en, src:'词库例句', own:false };
+}
+function renderTodayCtx(){
+  const slot = $('#today-ctx-slot');
+  if(!slot) return;
+  const pick = todayCtxPick();
+  if(!pick){ slot.innerHTML = ''; return; }
+  slot.innerHTML = `
+    <section class="today-ctx" aria-label="今日语境">
+      <div class="tc-head">
+        <span class="tc-eyebrow">今日语境 · 把词叼回巢</span>
+        <button class="link-btn" data-go-reader>读一段短文摘生词 →</button>
+      </div>
+      <p class="tc-sentence">${ctxClozeHTML(pick.s, pick.card.w)}</p>
+      <div class="tc-src">— ${esc(pick.src)}${pick.card.deckName ? ' · ' + esc(pick.card.deckName) : ''}</div>
+      <div class="tc-foot">
+        <span class="tiny">句子是窝，词是飞出去的鸟。先读原句，想想空格里是谁。</span>
+        <button class="btn soft sm" id="today-ctx-go">把词填回去 ${ICO.arrow}</button>
+      </div>
+    </section>`;
+  const btn = $('#today-ctx-go');
+  if(btn) btn.addEventListener('click', () => startTodayContext(pick));
+}
+function startTodayContext(pick){
+  if(!pick || !pick.card) return;
+  const c = pick.card;
+  if(!ctxOf(c.id)){
+    state.contexts[c.id] = { s: String(pick.s || '').slice(0, 500), src: pick.own ? '' : '词库例句', media: null };
+    save();
+  }
+  startSession('context', { ids:[c.id] });
+}
+
+/* 书架：每本「书」是一个词库，底部亮色是已学比例；v2.1 上方一根树枝，停着已学的小鸟 */
+const NB_BIRD_PATH = 'M2.2 11.6 4.9 9.8C3.9 8.9 4.4 6.6 6.8 6.3 7.1 4.5 8.6 3.4 10.2 3.9 11.6 4.3 12.3 5.5 12.1 6.6L14.2 6.1 12.1 7.9C11.6 9.9 9.9 11.3 7.7 11.3 6.4 11.3 5.2 10.8 4.6 10.3L2.1 12.1Z';
+const NEST_BOOKEND = '<svg viewBox="0 0 40 32" aria-hidden="true" focusable="false"><path d="M4 15.5c1 8.6 7.5 13.7 16 13.7s15-5.1 16-13.7" fill="currentColor"/><path d="M8.5 19.6c6 3.2 18 3.2 23 0M11.5 24c4.6 2 12.4 2 17 0" fill="none" stroke="var(--bg)" stroke-width="1.5" stroke-linecap="round" opacity=".55"/><path d="M2.5 15.2c4-2.6 8.4-3.6 12.2-3.2M37.5 15.2c-4-2.6-8.4-3.6-12.2-3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><ellipse cx="20" cy="10.5" rx="4.2" ry="5.2" fill="var(--surface)" stroke="currentColor" stroke-width="1.6"/><circle cx="21.4" cy="9.4" r=".8" fill="currentColor"/></svg>';
 function renderShelf(){
-  const decks = DECKS.filter(d => d.id !== 'mine' || allCache.some(c => c.deck === 'mine'));
+  const decks = visibleDecks();
   const heights = [176, 152, 166, 142, 158, 182, 148, 162];
   const maxN = Math.max(1, ...decks.map(d => allCache.filter(c => c.deck === d.id).length));
-  $('#deck-grid').innerHTML = `<div class="shelf">${decks.map((d, i) => {
+  /* B2：归巢架 —— 已学单词按数量停在树枝上（最多画 18 只，其余折成 +N） */
+  const seenTotal = allCache.filter(c => seen(c.id)).length;
+  const NB_MAX = 18;
+  let nbBirds = '';
+  if(seenTotal === 0){
+    nbBirds = `<svg class="nb-bird hollow" viewBox="0 0 14 14" aria-hidden="true"><path d="${NB_BIRD_PATH}" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg><span class="nb-empty">架空着 · 学会的单词会变成小鸟停在这里</span>`;
+  }else{
+    const nB = Math.min(seenTotal, NB_MAX);
+    let bs = '';
+    for(let i = 0; i < nB; i++) bs += `<svg class="nb-bird" viewBox="0 0 14 14" aria-hidden="true"><path d="${NB_BIRD_PATH}" fill="currentColor"/></svg>`;
+    nbBirds = bs + (seenTotal > NB_MAX ? `<span class="nb-more">+${seenTotal - NB_MAX}</span>` : '');
+  }
+  const nestBranch = `<div class="nest-branch" aria-hidden="true">
+    <svg class="nb-line" viewBox="0 0 300 14" preserveAspectRatio="none"><path d="M2 9 C 50 3, 110 12, 170 7 S 262 5, 298 9"/><path d="M40 6 C 46 3, 52 3, 58 5M232 6 C 240 3, 250 4, 258 7" opacity=".7"/></svg>
+    <div class="nb-birds">${nbBirds}</div>
+  </div>`;
+  $('#deck-grid').innerHTML = nestBranch + `<div class="shelf">${decks.map((d, i) => {
     const cards = allCache.filter(c => c.deck === d.id);
     const done = cards.filter(c => seen(c.id)).length;
     const p = cards.length ? Math.round(done / cards.length * 100) : 0;
@@ -675,22 +909,21 @@ function renderShelf(){
       <span class="spine-count">${done}<em>/${cards.length}</em></span>
       <i class="spine-fill" style="height:${p}%"></i>
     </button>`;
-  }).join('')}<i class="bookend" aria-hidden="true"></i></div><div class="shelf-plank" aria-hidden="true"></div>`;
+  }).join('')}<i class="bookend" aria-hidden="true">${NEST_BOOKEND}</i></div><div class="shelf-plank" aria-hidden="true"></div>`;
 }
 
+/* 目标计划收成一条细线：只显示进度与「调整」链接，不再放第二个主按钮（体验 1/2） */
 function renderGoalCard(){
   const slot = $('#goal-slot');
   if(!slot) return;
   if(!state.goal){
     slot.innerHTML = `
-      <div class="goal-card empty-goal">
+      <div class="goal-card compact empty-goal">
         <div class="goal-badge">${ICO.target}</div>
         <div class="goal-body">
-          <div class="goal-eyebrow">目标计划</div>
-          <div class="goal-title">给自己定一个截止日期</div>
-          <div class="goal-sub">选好目标日期和词数，自动算出每天背多少。</div>
+          <div class="goal-title">想自己定天数？按截止日期自动折算每天背多少</div>
         </div>
-        <button class="btn soft sm" id="goal-edit">定制计划</button>
+        <button class="link-btn" id="goal-edit">定制计划 →</button>
       </div>`;
     return;
   }
@@ -702,14 +935,11 @@ function renderGoalCard(){
     ? `目标已完成 · <em>${total}</em> 词`
     : `${fmtDateCN(state.goal.date)}前学完 <em>${total}</em> 词`;
   slot.innerHTML = `
-    <div class="goal-card">
+    <div class="goal-card compact">
       <div class="goal-badge">${ICO.target}</div>
       <div class="goal-body">
         <div class="goal-head">
-          <div>
-            <div class="goal-eyebrow">我的目标计划</div>
-            <div class="goal-title">${title}</div>
-          </div>
+          <div class="goal-title">${title}</div>
           <button class="link-btn" id="goal-edit">调整</button>
         </div>
         <div class="goal-bar"><i style="width:${pct}%"></i></div>
@@ -741,18 +971,23 @@ function renderHeat(){
     <div class="heat-legend">少 <i data-l="1"></i><i data-l="2"></i><i data-l="3"></i><i data-l="4"></i> 多</div>`;
 }
 
+/* 计划面板只做「今天这一批学什么」的说明，不再放第二个「开始」按钮（体验 1）；点「查看路线」进二级页 */
 function renderPlanPanel(day){
   if(state.goal){ renderGoalPlanPanel(day); return; }
   const p = PLAN[day - 1];
   const total = planTotalDays();
   $('#plan-panel').innerHTML = `
-    <div class="panel-head"><h3>默认 ${total} 天词表冲刺</h3><span>DAY ${day} / ${total}</span></div>
+    <div class="panel-head"><h3>词表 ${total} 天路线</h3><span>参考节奏 · 第 ${day} 天</span></div>
     <div class="plan-body">
       <div class="plan-day"><b>${day}</b><small>${p.task}<br>${p.tip}</small></div>
       <div class="plan-dots">${PLAN.map(x => `<i class="${planDayDone(x.d) ? 'done' : ''} ${x.d === day ? 'today' : ''}" data-plan-day="${x.d}" title="第 ${x.d} 天 · ${x.task}">${x.d}</i>`).join('')}</div>
-      <button class="btn soft sm" data-plan-start="${day}">按计划学这一批</button>
-      <button class="flash-link" id="plan-custom" style="margin-top:10px">想按自己的天数背？改成我的计划 →</button>
+      <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <button class="flash-link" id="plan-open">查看全部 ${total} 天 →</button>
+        <button class="flash-link" id="plan-custom">改成我的计划 →</button>
+      </div>
     </div>`;
+  const po = $('#plan-open');
+  if(po) po.addEventListener('click', openPlan);
   const pc = $('#plan-custom');
   if(pc) pc.addEventListener('click', openGoalModal);
 }
@@ -771,13 +1006,15 @@ function renderGoalPlanPanel(day){
     return `<i class="${did ? 'done' : ''} ${d === day ? 'today' : ''}" data-plan-day="${d}" title="第 ${d} 天">${d}</i>`;
   }).join('') : '';
   $('#plan-panel').innerHTML = `
-    <div class="panel-head"><h3>${total} 天计划</h3><span>DAY ${day} / ${total}</span></div>
+    <div class="panel-head"><h3>${total} 天计划</h3><span>每天约 ${per} 词</span></div>
     <div class="plan-body">
       <div class="plan-day"><b>${day}</b><small>今天约 ${per} 个新词<br>已完成 ${done} / ${state.goal.total} 词 · ${goalDayLabel()}</small></div>
       <div class="plan-progress"><i style="width:${pct}%"></i></div>
       ${dots ? `<div class="plan-dots">${dots}</div>` : ''}
-      <button class="btn soft sm" data-plan-start="${day}">按计划学这一批</button>
+      <button class="flash-link" id="plan-open" style="align-self:flex-start">查看全部 ${total} 天 →</button>
     </div>`;
+  const po = $('#plan-open');
+  if(po) po.addEventListener('click', openPlan);
 }
 
 function selfAssess(id, level){
@@ -920,6 +1157,8 @@ function startSession(mode, opts = {}){
       questionMode:opts.mode || quizCfg.mode, planDay:null, ranges:null, lastOpts:opts, timeLogged:false
     };
   }
+  undoState = null;
+  if(session) session.hard = 0;
   go('study');
   const pageMeta = session.mode === 'quiz'
     ? ['快速测验', '答错自动进入复习计划']
@@ -980,65 +1219,116 @@ function renderFlashStudy(){
   if(s.view === 'list') return;
 
   const flashCard = $('#flash-card');
-  flashCard.addEventListener('click', e => { if(!e.target.closest('[data-detail],[data-say],[data-mnemo]')) toggleFlash(); });
+  flashCard.addEventListener('click', e => { if(!e.target.closest('[data-detail],[data-say],[data-mnemo],[data-hint-opt]')) toggleFlash(); });
   flashCard.addEventListener('keydown', e => {
+    if(e.target.closest('[data-hint-opt]')) return;
     if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); toggleFlash(); }
   });
   const play = $('#study-play');
   if(play) play.addEventListener('click', e => { e.stopPropagation(); speak(card.w, play); });
   $$('[data-judge]', $('#study-root')).forEach(btn => btn.addEventListener('click', e => { e.stopPropagation(); judgeFlash(btn.dataset.judge); }));
+  /* 体验 4 · L3：四选一释义，选完只标对错，不翻面、不泄露单词 */
+  $$('[data-hint-opt]', $('#study-root')).forEach(btn => btn.addEventListener('click', e => {
+    e.stopPropagation();
+    if(!session || session.flipped || session.answered) return;
+    if(typeof session.hintPick === 'number' && session.hintPick >= 0) return;
+    const i = Number(btn.dataset.hintOpt);
+    session.hintPick = i;
+    const ok = i === session.hintAnswer;
+    $$('[data-hint-opt]', $('#study-root')).forEach((b, idx) => {
+      b.disabled = true;
+      if(idx === session.hintAnswer) b.classList.add('ok');
+      else if(idx === i) b.classList.add('bad');
+      else b.classList.add('dim');
+    });
+    const tip = $('#ctx-hint-tip');
+    if(tip){
+      tip.textContent = ok ? '选对了，翻面确认并判断记没记住。' : '这次没选对，翻面看答案——今天它会再出现一次。';
+      tip.classList.add(ok ? 'ok' : 'bad');
+    }
+  }));
+  const ub = $('#undo-judge');
+  if(ub) ub.addEventListener('click', e => { e.stopPropagation(); undoJudge(); });
   autoSpeakCard(card, s);
+}
+
+/* H10：英美音标相同（词库未区分）时只显示一个，不再并排写 UK / US 两份一样的 */
+function ipaHTML(card){
+  if(card.ipa && card.ipaUs && card.ipaUs !== card.ipa)
+    return `<span><em>UK</em> /${esc(card.ipa)}/</span><span><em>US</em> /${esc(card.ipaUs)}/</span>`;
+  if(card.ipa) return `<span class="ipa-same" title="英音与美音音标相同">/${esc(card.ipa)}/</span>`;
+  return '';
+}
+
+/* 体验 4：语境卡正面三级台阶（L1 纯填空 / L2 首字母+词性+中文首字，默认 / L3 四选一释义） */
+function ctxHintHTML(card, mode, s){
+  const w = String(card.w || '').trim();
+  if(mode === 'l1' || !w) return '';
+  if(mode === 'l3'){
+    if(!s.hintOpts || s.hintCardId !== card.id){
+      const same = allCache.filter(c => c.type === card.type && c.id !== card.id);
+      const opts = shuffle([card.cn, ...uniqueValues(same.map(c => c.cn), card.cn, 3)]);
+      s.hintOpts = opts;
+      s.hintAnswer = opts.indexOf(card.cn);
+      s.hintCardId = card.id;
+      s.hintPick = -1;
+    }
+    return `<div class="ctx-hint" id="ctx-hint">
+      <div class="ctx-hint-opts">${s.hintOpts.map((o, i) => `<button class="hint-opt" data-hint-opt="${i}" type="button">${esc(o)}</button>`).join('')}</div>
+      <div class="ctx-hint-tip" id="ctx-hint-tip">四选一：这句里的它是什么意思？</div>
+    </div>`;
+  }
+  const letters = (w.match(/[A-Za-z]/g) || []).join('');
+  const first = letters[0] || '';
+  const mask = first + '·'.repeat(Math.max(1, Math.min(12, letters.length - 1)));
+  const cnFirst = String(card.cn || '').trim()[0] || '';
+  return `<div class="ctx-hint" id="ctx-hint">
+    <div class="ctx-hint-line">${card.pos ? `<span class="ch-tag">${esc(card.pos)}</span>` : ''}<b>${esc(mask)}</b>（${letters.length} 个字母）${cnFirst ? ` · 释义以「<b>${esc(cnFirst)}</b>」开头` : ''}</div>
+    <div class="ctx-hint-tip">先按提示回忆，再翻面核对</div>
+  </div>`;
 }
 
 function flashCardHTML(card){
   const s = session;
-  const ipa = [
-    card.ipa ? `<span><em>UK</em> /${esc(card.ipa)}/</span>` : '',
-    card.ipaUs && card.ipaUs !== card.ipa ? `<span><em>US</em> /${esc(card.ipaUs)}/</span>` : ''
-  ].filter(Boolean).join('');
-  const forms = card.forms && card.forms.length
-    ? `<div class="forms">${card.forms.map(([k,v]) => `<span class="form-chip"><i>${esc(k)}</i><b>${esc(v)}</b></span>`).join('')}</div>`
-    : '';
-  const defs = card.defs && card.defs.length
-    ? `<div class="defs">${card.defs.map(d => esc(d)).join('；')}</div>` : '';
-  const ex = (card.ex || [])[0];
-  const exHTML = ex ? `<div class="example">
-      <div class="ex-en"><span class="ex-text">${esc(ex.en)}</span><button class="mini-speak" data-say="${escAttr(ex.en)}" aria-label="朗读例句">${ICO.speak}</button></div>
-      ${ex.zh ? `<div class="ex-zh">${esc(ex.zh)}</div>` : ''}
-    </div>` : '';
-  const note = card.note ? `<div class="flash-back-note">搭配：${esc(card.note)}</div>` : '';
+  const ipa = ipaHTML(card);
   const mn = state.mnemonics[card.id];
+  /* 体验 7：记忆提示从灰色虚线链接改成实心按钮 */
   const mnHTML = mn
     ? `<div class="mnemonic-box"><b>记忆提示<button class="mnemo-edit" data-mnemo="${escAttr(card.id)}" aria-label="修改记忆提示">改</button></b>${nl2br(mn)}</div>`
-    : `<button class="flash-link mnemo-add" data-mnemo="${escAttr(card.id)}">＋ 写一条记忆提示（词根 / 拆词 / 联想）</button>`;
+    : `<button class="btn soft sm mnemo-add" data-mnemo="${escAttr(card.id)}">＋ 加一条记忆提示</button>`;
   const typeLabel = card.type === 'phrase' ? '短语 / 表达' : '词汇';
   const ctx = ctxOf(card.id);
-  const ctxFront = ctx && s.mode === 'context'
+  const inCtx = s.mode === 'context' && !!ctx;
+  const ctxFrontMode = inCtx && !s.flipped;
+  const hintMode = state.settings.ctxHint || 'l2';
+  const ctxFront = inCtx
     ? `<div class="ctx-front-sentence">${ctxClozeHTML(ctx.s, card.w)}</div>
        ${ctx.src ? `<div class="ctx-src">— ${esc(ctx.src)}</div>` : ''}
-       <div class="flash-hint">先按句子意思回忆这个词，再翻面</div>`
+       ${s.flipped ? '' : ctxHintHTML(card, hintMode, s)}
+       <div class="flash-hint">${s.flipped ? '轻点卡片翻回正面' : '先按句子意思回忆这个词，再翻面'}</div>`
     : '';
-  const inCtx = s.mode === 'context' && ctx;
   const ctxBack = inCtx
     ? `<div class="label" style="margin-top:16px">原句语境</div>${ctxBlockHTML(card)}`
     : (ctx && ctx.media ? `<div class="label" style="margin-top:16px">片段</div>${ctxBlockHTML(card, { mediaOnly: true })}` : '');
-  const frontMain = s.mode === 'context' && ctx
+  const frontMain = inCtx
     ? ctxFront
     : `<h1 class="flash-word">${esc(card.w)}</h1>
-       <div class="flash-ipa">${ipa || '<span class="tiny">短语表达</span>'}</div>
+       <div class="flash-ipa">${ipa || '<span class="tiny">短语表达 · 点「朗读」听真人发音</span>'}</div>
        ${card.pos ? `<span class="flash-pos">${esc(card.pos)}</span>` : ''}
        ${ctx ? ctxBlockHTML(card, { noMedia: true }) : ''}
        <div class="flash-hint" id="flash-hint">${s.flipped ? '轻点卡片翻回正面' : '轻点卡片看答案'}</div>`;
   const kbd = s.flipped
     ? '<span><span class="kbd">←</span> 还不认识</span><span><span class="kbd">↓</span> 有点模糊</span><span><span class="kbd">→</span> 记住了</span><span><span class="kbd">S</span> 发音</span>'
     : '<span><span class="kbd">Space</span> 翻面</span><span><span class="kbd">S</span> 发音</span>';
+  /* N1：语境卡正面不渲染「详情」按钮（详情里有单词和释义），翻面后才给「完整详情 →」 */
+  const frontDetail = ctxFrontMode ? '' : `<button class="flash-detail" data-detail="${escAttr(card.id)}">详情</button>`;
 
   return `
     <div class="flash-stage">
       <div class="flash-card ${s.flipped ? 'flipped' : ''}" id="flash-card" role="button" tabindex="0" aria-label="点击卡片翻面查看答案">
-        <div class="flash-face flash-front">
-          <button class="flash-detail" data-detail="${escAttr(card.id)}">详情</button>
-          <div class="flash-deck-label">${s.mode === 'context' && ctx ? '语境填空 · ' + esc(card.deckName) : esc(card.deckName) + ' · ' + typeLabel}</div>
+        <div class="flash-face flash-front${inCtx ? ' is-ctx' : ''}">
+          ${frontDetail}
+          <div class="flash-deck-label">${inCtx ? '语境填空 · ' + esc(card.deckName) : esc(card.deckName) + ' · ' + typeLabel}</div>
           ${frontMain}
         </div>
         <div class="flash-face flash-back">
@@ -1048,12 +1338,9 @@ function flashCardHTML(card){
           </div>
           <div class="flash-back-word">${esc(card.w)}</div>
           <div class="meaning">${card.pos ? `<span class="pos">${esc(card.pos)}</span>` : ''}${esc(card.cn)}</div>
-          ${inCtx ? '' : defs}
-          ${inCtx ? '' : forms}
-          ${inCtx ? '' : exHTML}
-          ${inCtx ? '' : note}
           ${ctxBack}
           ${mnHTML}
+          <div class="flash-more-hint"><button class="flash-link" data-detail="${escAttr(card.id)}">看例句、词形变化与搭配 →</button></div>
         </div>
       </div>
     </div>
@@ -1066,6 +1353,7 @@ function flashCardHTML(card){
       <button class="judge-btn yes" data-judge="yes" ${s.answered ? 'disabled' : ''}><b>记住了</b><span>拉长间隔</span></button>
     </div>
     <div class="flash-note" id="flash-note">${s.answered ? '已记录，正在进入下一张…' : (s.flipped ? '看答案后，判断自己记没记住。' : '先自己回忆，再翻卡自测，比直接看答案记得久。')}</div>
+    ${undoState && undoState.session === s ? `<div class="undo-row"><button class="undo-btn" id="undo-judge" type="button">↩ 上一张点错了？撤销</button></div>` : ''}
     <div class="kbd-row" id="kbd-row">${kbd}</div>`;
 }
 
@@ -1109,6 +1397,46 @@ function toggleFlash(force){
     : '<span><span class="kbd">Space</span> 翻面</span><span><span class="kbd">S</span> 发音</span>';
 }
 
+/* H4：判断前给进度、当日统计、错词表拍一张快照；点错了可撤销回上一张 */
+function captureJudgeSnapshot(card){
+  const k = todayKey();
+  const prev = state.progress[card.id];
+  return {
+    cardId: card.id,
+    prog: prev ? JSON.parse(JSON.stringify(prev)) : null,
+    statsDay: state.stats[k] ? JSON.parse(JSON.stringify(state.stats[k])) : null,
+    wrongToday: state.wrongToday ? JSON.parse(JSON.stringify(state.wrongToday)) : null,
+    planStart: state.planStart
+  };
+}
+function undoJudge(){
+  const u = undoState;
+  if(!u) return;
+  if(session && session !== u.session){ undoState = null; toast('已开始新的学习，无法撤销上一组'); return; }
+  const k = todayKey();
+  const cid = u.snap.cardId || u.cardId;
+  if(u.snap.prog) state.progress[cid] = u.snap.prog; else delete state.progress[cid];
+  if(u.snap.statsDay) state.stats[k] = u.snap.statsDay; else delete state.stats[k];
+  state.wrongToday = u.snap.wrongToday;
+  state.planStart = u.snap.planStart;
+  save();
+  const s = u.session;
+  undoState = null;
+  if(session === s && s){
+    s.correct = u.counts.correct;
+    s.hard = u.counts.hard;
+    s.wrong = u.counts.wrong;
+    s.wrongCards = u.counts.wrongCards.slice();
+    s.idx = u.idx;
+    s.answered = false;
+    s.flipped = true;
+    renderStudy();
+  }else{
+    refreshAfterProgress();
+  }
+  toast('已撤销刚才的判断，重新选一次');
+}
+
 function judgeFlash(grade){
   const s = session;
   if(!s || s.answered) return;
@@ -1118,27 +1446,32 @@ function judgeFlash(grade){
   const correct = grade === 'yes';
   const hard = grade === 'hard';
   const card = s.queue[s.idx];
+  const snap = captureJudgeSnapshot(card);
+  /* H4：判断前的本组计数（撤销时恢复到这个值，而不是判断后的值） */
+  const preCounts = { correct:s.correct, hard:s.hard || 0, wrong:s.wrong, wrongCards:s.wrongCards.slice() };
   const first = rate(card.id, correct ? 4 : hard ? 3 : 2);
   const p = state.progress[card.id];
   if(p) p.self = correct ? 'easy' : hard ? 'hard' : 'again';
-  bumpStat(first ? 'new' : 'review', correct || hard);
+  /* N3：正确率只看「记住了」；「有点模糊」单列 hazy；「还不认识」记 wrong */
+  bumpStat(first ? 'new' : 'review', correct ? 'right' : hard ? 'hazy' : 'wrong');
   save();
   if(correct){ s.correct++; clearWrongToday(card.id); }
   else if(hard){
-    /* 模糊算答对（不拉低正确率），但今天要再见到它 */
-    s.correct++; markWrongToday(card.id);
+    /* 模糊不算答对，但今天要再见到它，所以进当天重练 */
+    s.hard = (s.hard || 0) + 1; markWrongToday(card.id);
   }
   else { s.wrong++; s.wrongCards.push(card); markWrongToday(card.id); }
   s.answered = true;
+  const idx = s.idx;
+  const mySession = s;
+  undoState = { session:s, idx, snap, counts: preCounts };
   $$('[data-judge]', $('#study-root')).forEach(b => { b.disabled = true; });
   const note = $('#flash-note');
   if(note) note.textContent = correct ? `记对了 · ${p ? p.int : 1} 天后复习`
     : hard ? `有点模糊 · ${p ? p.int : 1} 天后复习，今天会再练一次`
     : '记错了 · 明天再复习';
   const kbd = $('#kbd-row');
-  if(kbd) kbd.innerHTML = '<span><span class="kbd">Enter</span> 下一张</span>';
-  const idx = s.idx;
-  const mySession = s;
+  if(kbd) kbd.innerHTML = '<span><span class="kbd">Enter</span> 下一张</span><span><span class="kbd">Z</span> 撤销</span>';
   setTimeout(() => {
     if(!session || session !== mySession || session.idx !== idx) return;
     if(isModalOpen()){
@@ -1184,9 +1517,7 @@ function renderStudy(){
 
   const letters = ['A','B','C','D'];
   const isPhrase = card.type === 'phrase';
-  const ipaParts = [];
-  if(card.ipa) ipaParts.push(`<span><em>UK</em> /${esc(card.ipa)}/</span>`);
-  if(card.ipaUs && card.ipaUs !== card.ipa) ipaParts.push(`<span><em>US</em> /${esc(card.ipaUs)}/</span>`);
+  const ipaHTMLStr = ipaHTML(card);
   const spellWord = card.w.trim();
   const spellLetters = (spellWord.match(/[A-Za-z]/g) || []).length;
 
@@ -1207,14 +1538,14 @@ function renderStudy(){
   }else if(q.mode === 'spell'){
     headBlock = `
       <div class="word-line"><div class="meaning"><span class="pos">${esc(card.pos || '词')}</span>${esc(card.cn)}</div></div>
-      <div class="ipa-row">${ipaParts.join('') || '<span class="tiny">按释义拼写，注意词形变化</span>'}</div>`;
+      <div class="ipa-row">${ipaHTMLStr || '<span class="tiny">按释义拼写，注意词形变化</span>'}</div>`;
   }else{
     headBlock = `
       <div class="word-line">
         <h1 class="word ${isPhrase ? 'small' : ''}">${esc(card.w)}</h1>
         <button class="speak-btn" id="study-play" aria-label="播放发音">${ICO.speak}</button>
       </div>
-      <div class="ipa-row">${ipaParts.join('') || '<span class="tiny">短语表达，可直接听发音</span>'}</div>`;
+      <div class="ipa-row">${ipaHTMLStr || '<span class="tiny">短语表达 · 点朗读听发音</span>'}</div>`;
   }
 
   let answerBlock = '';
@@ -1323,7 +1654,6 @@ function finishAnswer(correct, selected){
 
 function revealHTML(card, correct){
   const pos = card.pos ? `<span class="pos">${esc(card.pos)}</span>` : '';
-  const defs = card.defs && card.defs.length ? `<div class="defs">${card.defs.map(d => esc(d)).join('；')}</div>` : '';
   const forms = card.forms && card.forms.length
     ? card.forms.map(([k,v]) => `<span class="form-chip"><i>${esc(k)}</i><b>${esc(v)}</b></span>`).join('')
     : '<span class="tiny">无词形变化 / 短语不适用</span>';
@@ -1336,7 +1666,7 @@ function revealHTML(card, correct){
   const mn = state.mnemonics[card.id];
   const mnLine = mn
     ? `<div class="mnemonic-box"><b>记忆提示<button class="mnemo-edit" data-mnemo="${escAttr(card.id)}" aria-label="修改记忆提示">改</button></b>${nl2br(mn)}</div>`
-    : `<button class="flash-link mnemo-add" data-mnemo="${escAttr(card.id)}">＋ 补一条记忆提示</button>`;
+    : `<button class="btn soft sm mnemo-add" data-mnemo="${escAttr(card.id)}">＋ 加一条记忆提示</button>`;
   const assess = correct ? `
     <div class="assess-box">
       <span class="assess-label">自评一下</span>
@@ -1352,7 +1682,7 @@ function revealHTML(card, correct){
         <div>
           <div class="label">释义</div>
           <div class="meaning">${pos}${esc(card.cn)}</div>
-          ${defs}
+          <button class="flash-link" data-detail="${escAttr(card.id)}" style="margin-top:6px">完整详情（词典释义 / 例句 / 搭配）→</button>
         </div>
         <div>
           <div class="label">词形变化</div>
@@ -1384,8 +1714,12 @@ function renderResult(){
     const d = state.stats[todayKey()];
     if(d) d.sec = (d.sec || 0) + Math.round((Date.now() - s.start) / 1000);
     save();
+    /* N9：每完成一组，轮播到下一条「为什么这么练」 */
+    if(s.mode !== 'quiz') strategyCursor = (strategyCursor + 1) % STRATEGIES.length;
   }
   const total = s.queue.length;
+  const hardN = s.hard || 0;
+  /* N3：正确率只看「记住了」；模糊、没记住都不算对 */
   const acc = total ? Math.round(s.correct / total * 100) : 0;
   const dailyDone = todayStats().new >= effectiveDailyNew();
   const due = dueCards().length;
@@ -1403,9 +1737,13 @@ function renderResult(){
   }else if(s.mode === 'retry'){
     const left = todayWrongCount();
     extraBtn = left ? `<button class="btn soft" data-res="retry">再练这 ${left} 个</button>` : '';
+  }else if(s.mode === 'context'){
+    extraBtn = `<button class="btn soft" data-res="again">再读一遍这组</button>`;
   }else{
     extraBtn = `<button class="btn soft" data-res="again">再测一组</button>`;
   }
+  const undoBtn = (undoState && undoState.session === s)
+    ? `<button class="btn ghost" data-res="undo">↩ 撤销最后一张</button>` : '';
 
   const wrongList = s.wrongCards.length ? `
     <div class="result-list">
@@ -1416,30 +1754,53 @@ function renderResult(){
   const msg = s.mode === 'retry'
     ? (s.wrong === 0 ? '全对，今天这些词都拿下了。' : `还剩 ${todayWrongCount()} 个没记住，可以再练一遍。`)
     : dailyDone && s.mode === 'new' ? '今日新词目标达成，接下来以复习为主。'
-    : s.wrong === 0 ? '全对。' : '错的词已进入复习计划，明天会再见到它们。';
-  const resultTitle = s.mode === 'quiz' ? '测验完成' : s.mode === 'review' ? '复习完成' : s.mode === 'retry' ? '错词重练完成' : '本组完成';
+    : s.wrong === 0 && hardN === 0 ? '全对。'
+    : hardN && s.wrong === 0 ? `记住了 ${s.correct} 个，${hardN} 个还有点模糊——它们今天会再出现一次。`
+    : '没记住的词已进入复习计划，明天会再见到它们。';
+  const resultTitle = s.mode === 'quiz' ? '测验完成' : s.mode === 'review' ? '复习完成' : s.mode === 'retry' ? '错词重练完成' : s.mode === 'context' ? '语境复习完成' : '本组完成';
+  /* B4：归巢反馈 —— 今天记住了多少个，就有多少个词飞回巢里 */
+  const homedToday = Math.max(0, ((state.stats[todayKey()] || {}).right || 0));
+  const nestIllo = `<svg viewBox="0 0 160 96" aria-hidden="true" focusable="false">
+    <path d="M10 26c10-12 26-18 44-14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-dasharray="2 7" opacity=".4"/>
+    <path d="M48 22c1.8-4.2 6.6-5 9.6-2.4 1 .9 1.6 2.2 1.9 3.6l2.8-.9-2 2.3c-1 3-4 4.2-7 3.4-2.6-.8-4.4-3.2-5.3-6z" fill="currentColor" opacity=".85"/>
+    <path d="M28 40c1.3-3 4.8-3.7 7-1.7.7.6 1.1 1.5 1.3 2.6l2-.6-1.5 1.7c-.8 2.2-3 3-5.1 2.4-1.9-.6-3.1-2.4-3.7-4.4z" fill="currentColor" opacity=".55"/>
+    <path d="M30 59c4 18 23 28 50 28s46-10 50-28" fill="currentColor" opacity=".14"/>
+    <path d="M30 59c4 18 23 28 50 28s46-10 50-28" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+    <path d="M40 69c14 8 66 8 80 0M48 79c16 6 48 6 64 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity=".45"/>
+    <path d="M23 58c8-6 18-8 27-7M137 58c-8-6-18-8-27-7M44 55l-4-9M116 55l4-9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" opacity=".7"/>
+    <path d="M78 48c1.8-6 7.6-9 12.6-6.4 3.2 1.7 4.8 5 4.4 8.4-.4 3.6-3.4 6.6-8 7l-9 .9 3.4-5.4c-.6-1.6-.7-3.2-.4-4.5z" fill="currentColor"/>
+    <circle cx="89" cy="45" r="1.4" fill="var(--surface)"/>
+    <path d="M94 44l4.4-.8-3.6 2.8z" fill="currentColor"/>
+  </svg>`;
   $('#study-root').innerHTML = `
     <div class="result-card">
-      <div class="result-orb">${s.wrong === 0 ? ICO.check : ICO.review}</div>
+      <div class="result-orb nest" aria-hidden="true">${nestIllo}</div>
       <h2>${resultTitle}</h2>
+      <p class="result-nest">今天有 <b>${homedToday}</b> 个词归巢了</p>
       <p>${msg}</p>
-      <div class="result-stats">
-        <div><b>${s.correct}</b><span>答对</span></div>
-        <div><b>${s.wrong}</b><span>答错</span></div>
+      <div class="result-stats four">
+        <div><b>${s.correct}</b><span>记住了</span></div>
+        <div><b>${hardN}</b><span>有点模糊</span></div>
+        <div><b>${s.wrong}</b><span>还没记住</span></div>
         <div><b>${acc}%</b><span>正确率</span></div>
       </div>
       ${wrongList}
       <div class="result-actions">
         ${extraBtn}
+        ${undoBtn}
         <button class="btn primary" data-res="home">返回首页</button>
       </div>
+      ${strategyCardHTML()}
     </div>`;
   window.scrollTo(0, 0);
 
+  const sn = $('#strategy-next');
+  if(sn) sn.addEventListener('click', () => { strategyCursor++; renderResult(); });
   $$('[data-res]', $('#study-root')).forEach(btn => btn.addEventListener('click', () => {
     const act = btn.dataset.res;
     const opts = Object.assign({}, s.lastOpts || {});
-    if(act === 'home'){ session = null; go('home'); return; }
+    if(act === 'home'){ session = null; undoState = null; go('home'); return; }
+    if(act === 'undo'){ undoJudge(); return; }
     if(act === 'review'){ session = null; startSession('review'); return; }
     if(act === 'retry'){ session = null; startSession('retry'); return; }
     if(act === 'again'){
@@ -1449,6 +1810,7 @@ function renderResult(){
         startSession('new', Object.assign(opts, { allowExtra:true }));
       }
       else if(s.mode === 'review') startSession('review', opts);
+      else if(s.mode === 'context') startSession('context', opts);
       else startSession('quiz', opts);
     }
   }));
@@ -1465,7 +1827,20 @@ function letterOf(c){
   const ch = (c.w || '').trim()[0];
   return ch ? ch.toUpperCase() : '';
 }
+function renderLibPackBanner(){
+  const slot = $('#lib-pack-slot');
+  if(!slot) return;
+  const p = packMeta();
+  if(!p || packInstalled(p.id)){ slot.innerHTML = ''; return; }
+  slot.innerHTML = `<div class="pack-banner">
+    <div class="pb-text"><b>CET-4 大纲词库包 · ${p.count} 词</b><span>四级大纲词表（开源 ECDICT）：音标、词性、中文释义、词形变化，不含例句。装进书架后可以按「四级大纲词」单独筛出来学，不联网。</span></div>
+    <button class="btn primary sm" id="lib-install-pack">安装到书架</button>
+  </div>`;
+  const b = $('#lib-install-pack');
+  if(b) b.addEventListener('click', () => installPack());
+}
 function renderLibrary(){
+  renderLibPackBanner();
   const counts = { all: allCache.length, new:0, learning:0, mastered:0, wrong:0, star:0 };
   allCache.forEach(c => {
     counts[statusOf(c.id)]++;
@@ -1482,7 +1857,7 @@ function renderLibrary(){
   const deckChips = [['all','全部词库',allCache.length], ...DECKS.filter(d => deckCounts[d.id]).map(d => [d.id, d.name, deckCounts[d.id]])];
 
   $('#lib-chips').innerHTML = statusChips.map(([v,n,c]) =>
-    `<button class="filter-chip ${lib.status === v ? 'active' : ''}" data-status="${v}">${n}<span class="n">${c}</span></button>`
+    `<button class="filter-chip ${lib.status === v ? 'active' : ''}" data-status="${v}"${v === 'mastered' ? ` title="${MASTERED_TIP}"` : ''}>${n}<span class="n">${c}</span></button>`
   ).join('') + '<span class="chip-sep"></span>' + deckChips.map(([v,n,c]) =>
     `<button class="filter-chip ${lib.deck === v ? 'active' : ''}" data-deck-filter="${v}">${n}<span class="n">${c}</span></button>`
   ).join('');
@@ -1494,12 +1869,30 @@ function renderLibrary(){
     `<button class="lib-letter ${lib.letter === ch ? 'active' : ''} ${letterCounts[ch] ? '' : 'has-zero'}" data-letter="${ch}" title="${letterCounts[ch] || 0} 个词">${ch}</button>`
   ).join('');
 
+  /* v2.0 手机端：筛选条可横向滚动，把当前选中的词库 / 字母滚到中间，避免「选了四级大纲词却看不到它」；
+     选的是「全部」时回到最左，保证第一个状态筛选（全部）露出来 */
+  const centerInRow = (row, el, atStart) => {
+    if(!row) return;
+    if(atStart){ row.scrollLeft = 0; return; }
+    if(!el || row.scrollWidth <= row.clientWidth + 1) return;
+    const r = row.getBoundingClientRect(), e = el.getBoundingClientRect();
+    if(e.left >= r.left - 1 && e.right <= r.right + 1) return;   /* 已经完整可见就不动它（桌面宽屏 / 本来就露着的） */
+    if(isCoarsePointer()){
+      row.scrollLeft += (e.left + e.width / 2) - (r.left + r.width / 2);   /* 手机：滚到中间，左右各露一点邻居，看得出还能滑 */
+    } else {
+      row.scrollLeft += (e.right - r.right) + 8;                            /* 桌面：最小滚动，刚好把它露出来，不遮住左边的状态筛选 */
+    }
+  };
+  centerInRow($('#lib-chips'), $('.filter-chip.active[data-deck-filter]', $('#lib-chips')), lib.deck === 'all');
+  centerInRow($('#lib-letters'), $('.lib-letter.active', $('#lib-letters')), lib.letter === 'all');
+
   $$('[data-sort]', $('#lib-sort')).forEach(b => b.classList.toggle('active', b.dataset.sort === lib.sort));
 
   const list = filteredCards();
   const shown = list.slice(0, lib.limit);
   const sortNames = { az:'A–Z 排序', new:'未学优先', wrong:'错题优先', mastered:'已掌握优先' };
   $('#lib-summary').textContent = `共 ${list.length} 个词条 · 显示 ${shown.length} 个 · ${sortNames[lib.sort] || 'A–Z 排序'}`;
+  $('#lib-summary').title = MASTERED_TIP;
   $('#lib-list').innerHTML = shown.length ? shown.map(cardRowHTML).join('') : `
     <div class="empty"><div class="big">Aa</div><p>没有找到符合条件的词条<br><span class="tiny">换个关键词、状态或字母再试</span></p></div>`;
   $('#lib-more').style.display = list.length > lib.limit ? 'inline-flex' : 'none';
@@ -1533,7 +1926,7 @@ function filteredCards(){
       else if(statusOf(c.id) !== lib.status) return false;
     }
     if(q){
-      const hay = (c.w + ' ' + c.cn + ' ' + (c.note || '') + ' ' + (c.defs || []).join(' ')).toLowerCase();
+      const hay = (c.w + ' ' + c.cn + ' ' + (c.note || '') + ' ' + (c.defs || []).join(' ') + ' ' + (c.deckName || '') + ' ' + (c.scene || '')).toLowerCase();
       if(!hay.includes(q)) return false;
     }
     return true;
@@ -1551,8 +1944,9 @@ function startFilteredStudy(cards){
   const queue = cards.slice(0, 60);
   if(!queue.length){ toast('当前筛选结果里没有词'); return; }
   if(cards.length > queue.length) toast(`一次最多学 60 个，先取筛选结果的前 ${queue.length} 个`);
+  undoState = null;
   session = {
-    mode:'new', queue, idx:0, start:Date.now(), correct:0, wrong:0, wrongCards:[],
+    mode:'new', queue, idx:0, start:Date.now(), correct:0, hard:0, wrong:0, wrongCards:[],
     answered:false, view:'card', flipped:false, deck:'all', questionMode:'en2cn', quizStyle:false,
     planDay:null, ranges:null, lastOpts:{ allowExtra:true, filtered:true }, timeLogged:false
   };
@@ -1600,7 +1994,11 @@ function openDetail(id){
       <div class="ex-en"><span class="ex-text">${esc(e.en)}</span><button class="mini-speak" data-say="${escAttr(e.en)}" aria-label="朗读例句">${ICO.speak}</button></div>
       ${e.zh ? `<div class="ex-zh">${esc(e.zh)}</div>` : ''}
     </div>`).join('');
-  const defs = c.defs && c.defs.length ? `<div class="defs">${c.defs.map(d => esc(d)).join('；')}</div>` : '';
+  /* v2.1：defs 里与「词性 + 释义」重复的条目不再重复展示（短语词条 defs=[cn] 时只留上面那行） */
+  const normDef = s => String(s || '').replace(/\s+/g, '').replace(/[,，]/g, '，');
+  const defKey1 = normDef(c.cn), defKey2 = normDef((c.pos || '') + ' ' + (c.cn || ''));
+  const extraDefs = (c.defs || []).filter(d => d && normDef(d) !== defKey1 && normDef(d) !== defKey2);
+  const defs = extraDefs.length ? `<div class="defs">${extraDefs.map(d => esc(d)).join('；')}</div>` : '';
   const nextDue = p.due ? `<span class="pill-stat">下次复习 ${p.due}</span>` : '<span class="pill-stat">尚未学习</span>';
   const totalAns = (p.right || 0) + (p.wrong || 0);
   const acc = totalAns ? Math.round((p.right || 0) / totalAns * 100) : 0;
@@ -1613,7 +2011,7 @@ function openDetail(id){
         <div class="detail-head">
           <div>
             <h2 class="detail-word">${esc(c.w)}</h2>
-            <div class="detail-ipa">${c.ipa ? 'UK /' + esc(c.ipa) + '/' : ''} ${c.ipaUs && c.ipaUs !== c.ipa ? 'US /' + esc(c.ipaUs) + '/' : ''}</div>
+            <div class="detail-ipa">${c.ipa && c.ipaUs && c.ipaUs !== c.ipa ? 'UK /' + esc(c.ipa) + '/ · US /' + esc(c.ipaUs) + '/' : (c.ipa ? '/' + esc(c.ipa) + '/' : (c.type === 'phrase' ? '短语表达 · 点喇叭听发音' : ''))}</div>
           </div>
           <button class="speak-btn" data-say="${escAttr(c.w)}" aria-label="发音">${ICO.speak}</button>
         </div>
@@ -1625,7 +2023,7 @@ function openDetail(id){
       ${c.type === 'phrase' ? '<span class="chip">短语 / 表达</span>' : ''}
       ${c.star ? '<span class="chip star">★ 写作必备</span>' : ''}
       ${c.scene ? `<span class="chip">${esc(c.scene)}</span>` : ''}
-      <span class="chip ${st}">${statusName(st)}</span>
+      <span class="chip ${st}"${st === 'mastered' ? ` title="${MASTERED_TIP}"` : ''}>${statusName(st)}</span>
     </div>
     <div class="detail-grid">
       <div>
@@ -1639,13 +2037,15 @@ function openDetail(id){
         <div class="label" style="margin-top:16px">学习记录</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <span class="pill-stat">复习 ${p.seen || 0} 次</span>
-          <span class="pill-stat">正确率 ${acc}%</span>
+          <span class="pill-stat" title="正确率只看「记住了」与「还不认识」">正确率 ${acc}%</span>
+          <span class="pill-stat">模糊 ${p.hazy || 0} 次</span>
           ${nextDue}
         </div>
+        <div class="tiny" style="margin-top:6px">${st === 'mastered' ? '已掌握：' + MASTERED_TIP + '。' : '当复习间隔排到 21 天及以上时记为「已掌握」。'}</div>
       </div>
     </div>
     <div class="label" style="margin-top:18px">例句</div>
-    ${ex || '<div class="tiny">暂无例句，可在编辑中补充</div>'}
+    ${ex || `<div class="tiny">${c.deck === 'mine' ? '暂无例句，可在编辑中补充' : '这个词条暂未收录例句'}</div>`}
     ${c.note ? `<div class="note-line"><b>高频搭配</b>${esc(c.note)}</div>` : ''}
     <div class="detail-label-row" style="margin-top:18px">
       <span class="label" style="margin:0">记忆提示</span>
@@ -1774,10 +2174,36 @@ function editCard(id){
   });
 }
 
+/* 体验 7：首次写记忆提示时给一条自动草稿（只做常见前缀 / 后缀 / 音节拆分，不编词源） */
+const MN_AFFIX = {
+  pre:'pre- 前缀，表示「在…之前」', re:'re- 前缀，表示「再一次 / 往回」', con:'con- / com- 前缀，表示「一起、共同」', com:'con- / com- 前缀，表示「一起、共同」',
+  inter:'inter- 前缀，表示「在…之间」', trans:'trans- 前缀，表示「穿过、转移」', dis:'dis- 前缀，表示「分开 / 否定」', un:'un- 前缀，表示「不、相反」',
+  sub:'sub- 前缀，表示「在下面」', ex:'ex- 前缀，表示「向外、出去」', in:'in- / im- 前缀，可表示「向内」或「不」', im:'in- / im- 前缀，可表示「向内」或「不」'
+};
+const MN_SUFFIX = {
+  tion:'-tion 名词后缀，表示「动作 / 状态」', sion:'-sion 名词后缀', ment:'-ment 名词后缀「行为 / 结果」', ness:'-ness 名词后缀「性质」', ity:'-ity 名词后缀「性质」',
+  able:'-able 形容词后缀「能…的」', ible:'-ible 形容词后缀「能…的」', ful:'-ful 形容词后缀「充满…的」', less:'-less 形容词后缀「没有…的」',
+  ive:'-ive 形容词后缀', ous:'-ous 形容词后缀', ly:'-ly 副词后缀', ist:'-ist 名词后缀「…的人」', ism:'-ism 名词后缀「…主义」'
+};
+function suggestMnemonic(card){
+  const w = String(card.w || '').toLowerCase();
+  if(!/^[a-z]+$/.test(w)){
+    const ex = card.ex && card.ex[0] && card.ex[0].en;
+    return ex ? `放进句子记：${ex}` : `自己造一句用到「${card.w}」的句子，写在下面：`;
+  }
+  const bits = [];
+  for(const k of Object.keys(MN_AFFIX)){ if(w.startsWith(k) && w.length > k.length + 2){ bits.push(MN_AFFIX[k]); break; } }
+  for(const k of Object.keys(MN_SUFFIX)){ if(w.endsWith(k) && w.length > k.length + 2){ bits.push(MN_SUFFIX[k]); break; } }
+  if(bits.length) return `${bits.join('；')}。把 ${w} 拆开读一遍，再补一个和它有关的画面：`;
+  const syl = w.replace(/([aeiouy]+[^aeiouy]*)/g, '$1·').replace(/·$/, '');
+  return `按音节读：${syl}。再想一个熟悉的场景或谐音，补在下面：`;
+}
+
 function editMnemonic(id, afterSave){
   const c = cardMap.get(id);
   if(!c) return;
   const cur = state.mnemonics[id] || '';
+  const draft = cur ? '' : suggestMnemonic(c);
   openModal(`
     <div class="modal-head">
       <div><h2>记忆提示</h2><p>写给 <b>${esc(c.w)}</b>：词根、拆词、联想或一句小故事都可以。</p></div>
@@ -1786,7 +2212,8 @@ function editMnemonic(id, afterSave){
     <form id="mnemonic-form">
       <div class="form-field">
         <label>我的记忆线索</label>
-        <textarea name="text" rows="4" maxlength="2000" placeholder="例如：inspect = in（向内）+ spect（看）→ 向内看 → 检查">${esc(cur)}</textarea>
+        <textarea name="text" rows="4" maxlength="2000" placeholder="例如：inspect = in（向内）+ spect（看）→ 向内看 → 检查">${esc(cur || draft)}</textarea>
+        <div class="tiny" style="margin-top:6px">${cur ? '直接改就行，保存会覆盖旧内容。' : '已给一条自动草稿，改成你自己的话更好记；用不上就删掉重写。'}</div>
       </div>
       <div class="modal-actions">
         <button type="button" class="btn ghost" data-close>取消</button>
@@ -1965,7 +2392,7 @@ function renderReader(){
         <div class="reader-actions">
           <button class="btn primary" id="reader-start">开始阅读</button>
           <button class="btn ghost" id="reader-sample">用示例试试</button>
-          <span class="tiny">只在本机处理，不会上传。</span>
+          <span class="tiny">正文只留在本机，不会上传；点生词时会联网查释义（可在设置里关掉「阅读时联网查词」）。</span>
         </div>
       </div>`;
     $('#reader-start').addEventListener('click', () => {
@@ -2058,6 +2485,8 @@ async function lookupWord(word){
   const k = String(word || '').toLowerCase();
   const hit = cachedLookup(k);
   if(hit) return hit;
+  /* N2：设置里关掉「阅读时联网查词」后，只建卡不请求任何外部词典 */
+  if(state.settings.onlineLookup === false) return { ipa:'', pos:'', cn:'', defZh:'', defs:[], ex:null, offline:true };
   if(lookupInflight.has(k)) return lookupInflight.get(k);
   const job = (async () => {
     const info = { ipa:'', pos:'', cn:'', defZh:'', defs:[], ex:null };
@@ -2124,11 +2553,12 @@ function openReaderWord(idx){
   const meaning = card ? `${card.pos ? card.pos + ' ' : ''}${card.cn}` : '';
   const already = ctx && ctx.s === sent;
   const hit = card ? null : cachedLookup(word);
+  const offline = state.settings.onlineLookup === false;
   openModal(`
     <div class="modal-head">
       <div>
         <h2 style="font-family:var(--serif)">${esc(word)}</h2>
-        <p id="rw-head">${card ? esc(meaning) : hit ? '这个词还不在词库，加入时会一起存下来。' : '正在联网查这个词…'}</p>
+        <p id="rw-head">${card ? esc(meaning) : hit ? '这个词还不在词库，加入时会一起存下来。' : offline ? '离线模式：不联网查词，先建卡。' : '正在联网查这个词…'}</p>
       </div>
       <button class="modal-close" data-close aria-label="关闭">${ICO.x}</button>
     </div>
@@ -2149,11 +2579,15 @@ function openReaderWord(idx){
       const head = $('#rw-head');
       if(!head) return;
       const found = !!(res && (res.ipa || res.cn || res.defs.length));
+      const isOffline = !!(res && res.offline);
       head.textContent = found
         ? '这个词还不在词库，加入时会一起存下来。'
+        : isOffline ? '离线模式：不联网查词，先建卡。'
         : '联网没查到，先建卡，释义可在详情里补。';
       const box = $('#rw-info');
-      if(box) box.innerHTML = found ? lookupHTML(res) : '<div class="tiny">没有网络或词典里没有这个词，加入后可以在详情页「编辑词条」手动补。</div>';
+      if(box) box.innerHTML = found
+        ? lookupHTML(res)
+        : `<div class="tiny">${isOffline ? '设置 →「阅读时联网查词」打开后可以自动补全释义。' : '没有网络或词典里没有这个词，加入后可以在详情页「编辑词条」手动补。'}</div>`;
     };
     if(hit) fill(hit);
     else lookupWord(word).then(fill).catch(() => fill(null));
@@ -2275,20 +2709,21 @@ function renderQuiz(){
 
 /* ---------- 统计 ---------- */
 function renderStats(){
-  let totalRight = 0, totalWrong = 0, totalSec = 0, activeDays = 0;
-  Object.values(state.progress).forEach(p => { totalRight += p.right || 0; totalWrong += p.wrong || 0; });
+  let totalRight = 0, totalWrong = 0, totalHazy = 0, totalSec = 0, activeDays = 0;
+  Object.values(state.progress).forEach(p => { totalRight += p.right || 0; totalWrong += p.wrong || 0; totalHazy += p.hazy || 0; });
   Object.values(state.stats).forEach(s => { totalSec += s.sec || 0; if((s.new + s.review) > 0) activeDays++; });
   const learned = allCache.filter(c => seen(c.id)).length;
   const mastered = allCache.filter(c => statusOf(c.id) === 'mastered').length;
   const learning = allCache.filter(c => statusOf(c.id) === 'learning').length;
+  /* N3：正确率只看「记住了 / 还不认识」；「有点模糊」单独计数，不进分子也不进分母 */
   const acc = (totalRight + totalWrong) ? Math.round(totalRight / (totalRight + totalWrong) * 100) : 0;
   const totalWords = allCache.length;
   const fresh = allCache.length - learned;
 
   $('#stats-top').innerHTML = `
     <div class="stat-card"><b>${learned}<small>/ ${totalWords}</small></b><span>已学词条</span></div>
-    <div class="stat-card"><b>${mastered}<small>个</small></b><span>已掌握</span></div>
-    <div class="stat-card"><b>${acc}<small>%</small></b><span>总正确率</span></div>
+    <div class="stat-card" title="${MASTERED_TIP}"><b>${mastered}<small>个</small></b><span>已掌握</span></div>
+    <div class="stat-card" title="只看「记住了」与「还不认识」"><b>${acc}<small>%</small></b><span>总正确率</span></div>
     <div class="stat-card"><b>${activeDays}<small>天</small></b><span>有效学习</span></div>`;
 
   const days = [];
@@ -2326,15 +2761,19 @@ function renderStats(){
         <div><i class="dl"></i>学习中 <b>${learning}</b><span>${pct(learning)}%</span></div>
         <div><i class="df"></i>未学习 <b>${fresh}</b><span>${pct(fresh)}%</span></div>
       </div>
+      <p class="stats-note">「已掌握」= ${esc(MASTERED_TIP)}；学习中 = 已学过但间隔还不到 21 天。</p>
     </div>
     <div class="chart-card">
       <div class="panel-head"><h3>学习概况</h3><span>累计</span></div>
       <div class="ledger">
         <div class="ledger-row"><span>累计作答</span><b>${totalRight + totalWrong} 次</b></div>
-        <div class="ledger-row"><span>答对次数</span><b>${totalRight} 次</b></div>
+        <div class="ledger-row"><span>记住了</span><b>${totalRight} 次</b></div>
+        <div class="ledger-row"><span>有点模糊（单列）</span><b>${totalHazy} 次</b></div>
+        <div class="ledger-row"><span>还没记住</span><b>${totalWrong} 次</b></div>
         <div class="ledger-row"><span>专注学习</span><b>${Math.round(totalSec / 60)} 分钟</b></div>
         <div class="ledger-row"><span>每个学习日平均</span><b>${avgPerDay} 词</b></div>
       </div>
+      <p class="stats-note">正确率 = 记住了 ÷（记住了 + 还没记住）；「有点模糊」单列，不算答对也不拉低正确率，但会缩短复习间隔并在当天再出现一次。</p>
     </div>`;
 
   const wrongTop = allCache
@@ -2399,12 +2838,55 @@ function lookCardHTML(){
     </div>`;
 }
 
+/* ---------- v2.0：CET-4 大纲词库包（内置数据，本机安装） ---------- */
+function packInstallRowHTML(){
+  const p = packMeta();
+  if(!p) return '';
+  const on = packInstalled(p.id);
+  const learned = on ? allCache.filter(c => c.deck === p.id && seen(c.id)).length : 0;
+  return `<div class="setting-row pack-row" id="pack-row">
+    <div class="setting-info"><b>CET-4 大纲词库包</b><span>${p.count} 个四级大纲词，已排除高频词表里已有的词；带音标、词性和中文释义（开源词典 ECDICT · MIT），不含例句。${on ? `已安装到书架，已学 ${learned} / ${p.count}。` : '安装后书架上多一本「四级大纲词」，可单独筛选学习；全程本机完成，不联网。'}</span></div>
+    ${on
+      ? `<div class="pack-actions"><span class="pack-on">${ICO.check || ''}已安装</span><button class="btn ghost sm" data-act="uninstall-pack">移除</button></div>`
+      : `<button class="btn primary sm" data-act="install-pack">安装 · ${p.count} 词</button>`}
+  </div>`;
+}
+function installPack(silent){
+  const p = packMeta();
+  if(!p){ toast('这个词库包不在当前版本里'); return false; }
+  state.packs = state.packs || {};
+  if(state.packs[p.id]){ toast('「' + packTitle() + '」已经安装过了'); return true; }
+  state.packs[p.id] = true;
+  packCacheRows = null; packCacheCards = [];
+  save(); saveBackupNow();
+  rebuildIndex();
+  refreshAfterProgress();
+  renderLibrary();   /* 词库页可能正藏在别的视图后面，横幅/筛选也要同步 */
+  if(currentView === 'settings') renderSettings();
+  if(!silent) toast(`已安装「${packTitle()}」· ${p.count} 个词已加入书架和词库`);
+  return true;
+}
+function uninstallPack(){
+  const p = packMeta();
+  if(!p) return;
+  confirmModal('移除「' + packTitle() + '」？', '这本词库会从书架和词库隐藏；已经学过的词的进度会保留，重新安装就回来。', () => {
+    if(state.packs) delete state.packs[p.id];
+    packCacheRows = null; packCacheCards = [];
+    save(); saveBackupNow();
+    rebuildIndex();
+    refreshAfterProgress();
+    renderLibrary();
+    if(currentView === 'settings') renderSettings();
+    toast('已移除「' + packTitle() + '」，学习进度仍保留');
+  }, '移除');
+}
+
 function renderSettings(){
   const s = state.settings;
   $('#settings-slot').innerHTML = lookCardHTML() + `
     <div class="settings-card">
       <div class="setting-row">
-        <div class="setting-info"><b>每日新词目标</b><span>${state.goal ? (effectiveDailyNew() ? `当前由「我的学习计划」自动折算：约 ${effectiveDailyNew()} 词/天。` : '当前目标已完成，接下来以复习为主。') : `15 天冲刺建议 60 个；每组最多 ${GROUP_SIZE} 个，分 2–3 次完成。`}</span></div>
+        <div class="setting-info"><b>每日新词目标</b><span>${state.goal ? (effectiveDailyNew() ? `当前由「我的学习计划」自动折算：约 ${effectiveDailyNew()} 词/天。` : '当前目标已完成，接下来以复习为主。') : `默认 60 个；每组最多 ${GROUP_SIZE} 个，分 2–3 次完成。`}</span></div>
         ${state.goal ? `<span class="pill-stat">计划自动</span>` : segHTML('dailyNew', [[20,'20'],[40,'40'],[60,'60'],[80,'80']], s.dailyNew)}
       </div>
       <div class="setting-row">
@@ -2416,11 +2898,24 @@ function renderSettings(){
         ${segHTML('dailyReviewCap', [[60,'60'],[120,'120'],[200,'200'],[0,'不限']], s.dailyReviewCap)}
       </div>
       <div class="setting-row">
+        <div class="setting-info"><b>语境卡提示</b><span>语境挖空卡正面给多少台阶：纯填空留给老手；首字母 + 词性 + 中文首字是默认；四选一释义适合刚上手。</span></div>
+        ${segHTML('ctxHint', [['l1','纯填空'],['l2','首字母+词性'],['l3','四选一']], s.ctxHint)}
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><b>阅读时联网查词</b><span>开启后，阅读里点到词库没有的词，会向公开词典（dictionaryapi.dev / MyMemory）查音标和释义并缓存在本机。关闭后只建卡、不发任何请求。</span></div>
+        <button class="switch ${s.onlineLookup !== false ? 'on' : ''}" data-toggle="onlineLookup" role="switch" aria-checked="${s.onlineLookup !== false}" aria-label="阅读时联网查词"></button>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info"><b>考试词库</b><span>内置《CET-4 高频词 600 · 15 天冲刺词表》共 ${DATA.cards.length} 条（516 词 + 127 表达 + 98 短语），已启用。CET-6 词库待接入。</span></div>
+        <div class="seg"><button class="active" disabled>CET-4 · ${DATA.cards.length}</button><button disabled title="CET-6 词库待接入">CET-6 · 待接入</button></div>
+      </div>
+      ${packInstallRowHTML()}
+      <div class="setting-row">
         <div class="setting-info"><b>发音口音</b><span>单词和例句用浏览器自带语音朗读，可离线。</span></div>
         ${segHTML('accent', [['us','美音'],['uk','英音']], s.accent)}
       </div>
       <div class="setting-row">
-        <div class="setting-info"><b>发音来源</b><span>自动：朗读卡片用本机语音（立即出声），点喇叭听在线真人（更准）。离线时选「本机」。</span></div>
+        <div class="setting-info"><b>发音来源</b><span>自动：优先在线真人（单词和短语都走在线音频），失败或离线时回退本机语音。想让自动朗读只出声本机就选「本机」。</span></div>
         ${segHTML('speechSource', [['auto','自动'],['tts','本机'],['online','在线']], s.speechSource)}
       </div>
       <div class="setting-row">
@@ -2461,10 +2956,14 @@ function renderSettings(){
       </div>
     </div>
 
+    <div class="settings-card why-card">
+      <div class="card-title"><b>为什么这么练</b><span>12 条记忆策略 · 点标题展开</span></div>
+      ${whyListHTML()}
+    </div>
     <div class="settings-foot">
-      词库来自《CET-4 高频词 600 · 15 天冲刺词表》，音标、释义、词形与例句由有道词典补全，仅供个人学习使用。<br>
-      发音使用浏览器 SpeechSynthesis；数据只保存在本机浏览器，不上传服务器。<br>
-      版本 1.7 · 共 ${DATA.meta.wordCount} 词 + ${DATA.meta.phraseCount} 条表达 · 语境片段只存本机
+      词库来自《CET-4 高频词 600 · 15 天冲刺词表》；音标、词性、释义与词形来自 ECDICT（MIT 许可），例句与搭配为项目自编，可随项目公开分发。<br>
+      发音：优先在线真人（运行时请求第三方公开音频），失败或离线时回退浏览器 SpeechSynthesis；学习数据只保存在本机浏览器，不上传服务器。<br>
+      版本 ${APP_VERSION} · 内置 ${DATA.cards.length} 条（516 词 + 127 表达 + 98 短语 · ECDICT · MIT 音标释义 + 项目自编例句）${packMeta() ? ` · 可安装 CET-4 大纲词库包 ${packMeta().count} 词（ECDICT · MIT）` : ''} · 语境片段只存本机
     </div>`;
 
   $$('[data-look]', $('#settings-slot')).forEach(b => b.addEventListener('click', () => setLook(b.dataset.look, b.dataset.value)));
@@ -2478,6 +2977,8 @@ function renderSettings(){
     if(act === 'export') exportBackup();
     if(act === 'restore') $('#backup-input').click();
     if(act === 'goal') openGoalModal();
+    if(act === 'install-pack') installPack();
+    if(act === 'uninstall-pack') uninstallPack();
     if(act === 'test-voice') testVoice(b);
     if(act === 'reset-all') confirmModal('清空全部学习进度？', '词库和自定义词会保留，只重置学习记录与统计。此操作不可撤销。', () => {
       state.progress = {}; state.stats = {}; state.planStart = null; if(state.goal) state.goal.base = 0; save(); refreshAfterProgress(); renderSettings(); toast('学习进度已清空');
@@ -2496,6 +2997,8 @@ function setSetting(key, value){
   if(key === 'reviewStyle') value = pick(value, ['card','en2cn','cn2en','listen','spell'], 'card');
   if(key === 'speechSource') value = pick(value, ['auto','tts','online'], 'auto');
   if(key === 'voiceURI') value = String(value || '').slice(0, 200);
+  if(key === 'ctxHint') value = pick(value, ['l1','l2','l3'], 'l2');
+  if(key === 'onlineLookup') value = !!value;
   state.settings[key] = value;
   save();
   renderSettings();
@@ -2584,7 +3087,7 @@ function importBackupFile(file, done){
     confirmModal('恢复这份备份？', '当前进度、统计和自定义词会被备份内容覆盖。', () => {
       state = sanitizeState(obj.state);
       session = null;
-      save(); rebuildIndex(); applyTheme(); refreshAfterProgress(); renderLibrary(); renderQuiz(); renderSettings();
+      save(); saveBackupNow(); rebuildIndex(); applyTheme(); refreshAfterProgress(); renderLibrary(); renderQuiz(); renderSettings();
       go('home');
       toast('备份已恢复');
       if(done) done();
@@ -2892,6 +3395,10 @@ function fetchJSON(url, ms = 8000){
 }
 
 async function enrichCard(card){
+  if(state.settings.onlineLookup === false){
+    if(!card.forms.length && /^(v|n)/.test(String(card.pos || '').toLowerCase()) && /^[a-z]+$/i.test(card.w)) card.forms = guessForms(card.w, card.pos);
+    return;
+  }
   try{
     const data = await fetchJSON('https://api.dictionaryapi.dev/api/v2/entries/en/' + encodeURIComponent(card.w));
     const entry = Array.isArray(data) ? data[0] : null;
@@ -3053,7 +3560,7 @@ function openPlan(){
   if(state.goal){ openGoalPlan(); return; }
   const day = planDayNo();
   openModal(`
-    <div class="modal-head"><div><h2>15 天词表冲刺计划</h2><p>按词表附录 B 编排，当前第 ${day} 天。想按自己的天数背，去「定制计划」改截止日期。</p></div><button class="modal-close" data-close aria-label="关闭">${ICO.x}</button></div>
+    <div class="modal-head"><div><h2>15 天词表路线（参考）</h2><p>按词表附录 B 编排，当前第 ${day} 天。这是没有自定义计划时的参考节奏；想按自己的天数背，在首页或设置里「定制计划」。</p></div><button class="modal-close" data-close aria-label="关闭">${ICO.x}</button></div>
     <div class="plan-list">
       ${PLAN.map(p => `<div class="plan-row ${p.d === day ? 'today' : ''}">
         <span class="d">${p.d}</span>
@@ -3110,7 +3617,7 @@ function openModal(html, cls = '', opts = {}){
   const root = $('#modal-root');
   const hadOpen = !!root.innerHTML;
   if(!hadOpen) modalPrevFocus = document.activeElement;
-  root.innerHTML = `<div class="modal-backdrop" data-bd><div class="modal ${cls}" role="dialog" aria-modal="true">${html}</div></div>`;
+  root.innerHTML = `<div class="modal-backdrop${opts.backdrop === 'deep' ? ' deep' : ''}" data-bd><div class="modal ${cls}" role="dialog" aria-modal="true">${html}</div></div>`;
   document.body.classList.add('no-scroll');
   modalLocked = !!opts.locked;
   modalOnClose = typeof opts.onClose === 'function' ? opts.onClose : null;
@@ -3207,11 +3714,12 @@ function onlineAllowed(){
   if(state.settings.speechSource === 'tts') return false;
   return Date.now() >= onlineBlockedUntil;
 }
-/* 只把单词和短词组交给在线接口；整句例句走本机语音，避免长音频拖慢翻卡 */
+/* H8：在线真人发音接口支持短语，放宽到 ≤90 字符且 ≤12 个词；
+   长短语（如 respect the old and care for the young）也能听在线真人发音，不再只靠 TTS */
 function onlineSuitable(text){
   const t = String(text || '').trim();
-  if(!t || t.length > 40) return false;
-  return t.split(/\s+/).length <= 4;
+  if(!t || t.length > 90) return false;
+  return t.split(/\s+/).length <= 12;
 }
 function stopAudio(){
   const a = currentAudio;
@@ -3346,10 +3854,11 @@ function flushPendingSpeak(){
 function speak(text, btn, opts){
   if(!text) return false;
   opts = opts || {};
-  /* auto：自动朗读走本机（零延迟、不掉手势栈），用户主动点喇叭才走在线真人。
-     online：一律在线，失败回退本机。tts：一律本机。 */
+  /* auto：自动朗读也先试在线真人（更准），失败立刻回退本机 TTS；
+     online：一律在线，失败回退本机；tts：一律本机（预览 / 强制本机走 opts.tts）。
+     autoSpeakCard 的 opts.auto 不再排除在线音源（H9）。 */
   const wantOnline = !opts.tts && onlineAllowed() && onlineSuitable(text) &&
-    (state.settings.speechSource === 'online' || (state.settings.speechSource === 'auto' && !opts.auto));
+    (state.settings.speechSource === 'online' || state.settings.speechSource === 'auto');
   if(!SPEECH_OK && !wantOnline){ warnNoSpeech(); return false; }
   const now = Date.now();
   lastSpeakAt = now;
@@ -3492,12 +4001,22 @@ function bindGlobal(){
   window.addEventListener('drop', e => e.preventDefault());
 
   let searchTimer = null;
+  /* v2.0 手机端：触屏没有「/」键，不显示键盘聚焦提示 */
+  if(isCoarsePointer() && $('#lib-search')) $('#lib-search').placeholder = '搜索单词、释义或搭配…';
   $('#lib-search').addEventListener('input', e => {
     clearTimeout(searchTimer);
     const v = e.target.value;
     searchTimer = setTimeout(() => { lib.q = v; lib.limit = 60; renderLibrary(); }, 160);
   });
   $('#lib-export').addEventListener('click', exportBackup);
+  /* H12：按 / 直达词库搜索框（不在输入状态、不在弹窗或学习页时） */
+  document.addEventListener('keydown', e => {
+    if(e.key !== '/' || isTyping(e) || isModalOpen() || currentView === 'study') return;
+    e.preventDefault();
+    if(currentView !== 'library') go('library');
+    const inp = $('#lib-search');
+    if(inp){ inp.focus(); inp.select(); }
+  });
   const libRead = $('#lib-read');
   if(libRead) libRead.addEventListener('click', () => go('reader'));
   const mediaInput = $('#media-input');
@@ -3518,6 +4037,8 @@ function bindGlobal(){
     if(currentView !== 'study' || !session) return;
     if(e.key === 'Escape'){ exitStudy(); return; }
     const k = e.key;
+    /* H4：Z / Backspace 撤销上一张的判断 */
+    if((k === 'z' || k === 'Z' || k === 'Backspace') && undoState){ e.preventDefault(); undoJudge(); return; }
     if(session.answered){
       if(k === 'Enter'){ e.preventDefault(); nextCard(); }
       return;
@@ -3579,6 +4100,75 @@ function openPaste(){
   });
 }
 
+/* ---------- 体验 6：新用户三步引导（选天数 → 选每日词数 → 立刻进第一张卡），30 秒内完成，可跳过 ---------- */
+function shouldOnboard(){
+  if(state.onboarded) return false;
+  if(Object.keys(state.progress).length > 0) return false;
+  if(state.goal) return false;
+  return true;
+}
+function openOnboarding(){
+  const total = allCache.length;
+  const ob = { step:1, days:30, per:0 };
+  const perFor = d => Math.max(10, Math.min(200, Math.ceil(total / d / 5) * 5));
+  const skip = () => { state.onboarded = true; save(); };
+  const render = () => {
+    let body = '';
+    if(ob.step === 1){
+      body = `
+        <div class="ob-dots"><i class="on"></i><i></i><i></i></div>
+        <div class="modal-head"><div><h2>先定个节奏：几天过完这一本？</h2><p>${total} 个词条。选一个你觉得做得到的天数，之后随时能改。</p></div><button class="modal-close" data-close aria-label="跳过引导">${ICO.x}</button></div>
+        <div class="ob-wrap">
+          <div class="ob-options">
+            ${[[15,'15 天','冲刺 · 每天约 ' + perFor(15) + ' 词'],[30,'30 天','推荐 · 每天约 ' + perFor(30) + ' 词'],[45,'45 天','稳一点 · 每天约 ' + perFor(45) + ' 词'],[60,'60 天','每天一点点 · 约 ' + perFor(60) + ' 词']].map(([d,t,s]) => `<button type="button" class="ob-opt ${ob.days === d ? 'active' : ''}" data-ob-days="${d}"><b>${t}</b><span>${s}</span></button>`).join('')}
+          </div>
+          <div class="ob-more"><span class="ob-skip" id="ob-skip" role="button" tabindex="0">先跳过，随便看看</span><button type="button" class="btn primary" id="ob-next">下一步 →</button></div>
+        </div>`;
+    }else if(ob.step === 2){
+      const base = perFor(ob.days);
+      if(!ob.per) ob.per = base;
+      const opts = [...new Set([base, base + 15, base + 35, 60])].filter(n => n >= 10 && n <= 200).sort((a,b) => a - b);
+      body = `
+        <div class="ob-dots"><i class="on"></i><i class="on"></i><i></i></div>
+        <div class="modal-head"><div><h2>每天背多少个新词？</h2><p>${ob.days} 天过完 ${total} 条，平均每天约 ${base} 个。选少一点更容易坚持，之后还能加练。</p></div><button class="modal-close" data-close aria-label="跳过引导">${ICO.x}</button></div>
+        <div class="ob-wrap">
+          <div class="ob-options">
+            ${opts.map(n => `<button type="button" class="ob-opt ${ob.per === n ? 'active' : ''}" data-ob-per="${n}"><b>${n} 个 / 天${n === base ? ' · 推荐' : ''}</b><span>约 ${Math.ceil(total / n)} 天学完</span></button>`).join('')}
+          </div>
+          <div class="ob-more"><span class="ob-skip" id="ob-back" role="button" tabindex="0">← 上一步</span><button type="button" class="btn primary" id="ob-next">下一步 →</button></div>
+        </div>`;
+    }else{
+      body = `
+        <div class="ob-dots"><i class="on"></i><i class="on"></i><i class="on"></i></div>
+        <div class="modal-head"><div><h2>就按这个节奏来</h2><p>${ob.days} 天 · 每天约 ${ob.per} 个新词 · 共 ${total} 条。计划会自动折算到每一天，随时可以在设置里调整。</p></div><button class="modal-close" data-close aria-label="跳过引导">${ICO.x}</button></div>
+        <div class="ob-wrap">
+          <p class="ob-lead">接下来第一张卡：先自己回忆，再翻面；然后老实点「记住了 / 有点模糊 / 还不认识」。<br>点错了别怕，卡片下方有「撤销」。</p>
+          <div class="ob-more"><span class="ob-skip" id="ob-back" role="button" tabindex="0">← 上一步</span><button type="button" class="btn primary" id="ob-start">开始第一张卡 →</button></div>
+        </div>`;
+    }
+    openModal(body, 'sm', { onClose: skip, backdrop:'deep' });
+    $$('[data-ob-days]', $('#modal-root')).forEach(b => b.addEventListener('click', () => { ob.days = Number(b.dataset.obDays); ob.per = 0; render(); }));
+    $$('[data-ob-per]', $('#modal-root')).forEach(b => b.addEventListener('click', () => { ob.per = Number(b.dataset.obPer); render(); }));
+    const nx = $('#ob-next');
+    if(nx) nx.addEventListener('click', () => { if(ob.step === 2 && !ob.per) ob.per = perFor(ob.days); ob.step++; render(); });
+    const bk = $('#ob-back');
+    if(bk) bk.addEventListener('click', () => { ob.step--; render(); });
+    const sk = $('#ob-skip');
+    if(sk){ sk.addEventListener('click', () => { skip(); closeModal(true); }); sk.addEventListener('keydown', e => { if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); skip(); closeModal(true); } }); }
+    const st = $('#ob-start');
+    if(st) st.addEventListener('click', () => {
+      const today = todayKey();
+      state.goal = { date: addDays(today, Math.max(0, ob.days - 1)), total, start: today, base: 0, createdAt: today };
+      state.settings.dailyNew = Math.round(Math.min(200, Math.max(10, ob.per || perFor(ob.days))));
+      state.onboarded = true;
+      save(); saveBackupNow(); closeModal(true);
+      refreshAfterProgress(); renderSettings();
+      startSession('new', {});
+    });
+  };
+  render();
+}
+
 /* ---------- 启动 ---------- */
 function init(){
   try{
@@ -3598,6 +4188,15 @@ function init(){
   renderStats();
   renderSettings();
   go('home');
+  /* H5：旧键迁移 / 从备份恢复等提示 */
+  if(bootNotice) setTimeout(() => toast(bootNotice), 500);
+  /* 体验 6：全新用户（无进度、无计划）才弹三步引导；老用户直接标记已引导，避免重置进度后又冒出来 */
+  if(shouldOnboard()){
+    setTimeout(openOnboarding, 350);
+  }else if(!state.onboarded){
+    state.onboarded = true;
+    save();
+  }
 }
 
 document.addEventListener('DOMContentLoaded', init);

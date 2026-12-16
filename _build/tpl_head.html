@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#f4f1ea">
-<meta name="description" content="词巢 WordNest：单文件、离线可用的 CET-4 单词记忆应用。翻卡 + 间隔重复 + 四种测验，742 个词条，界面可自定义。">
+<meta name="description" content="词巢 WordNest：单文件、离线可用的 CET-4 单词记忆应用。翻卡 + 语境填空 + 阅读摘句 + 间隔重复，741 个词条，界面可自定义。">
 <meta property="og:title" content="词巢 WordNest · CET-4 单词">
 <meta property="og:description" content="单文件、离线可用的 CET-4 单词记忆应用：翻卡 + 间隔重复 + 四种测验，界面可自定义。">
 <meta property="og:type" content="website">
@@ -12,12 +12,14 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="format-detection" content="telephone=no">
 <title>词巢 WordNest · CET-4 单词</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231c1b18'/%3E%3Ctext x='32' y='45' font-size='36' text-anchor='middle' fill='%23f4f1ea' font-family='serif' font-weight='700'%3E%E8%AF%8D%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231c1b18'/%3E%3Cg fill='none' stroke='%23f4f1ea' stroke-width='4' stroke-linecap='round'%3E%3Cpath d='M12 36c2 12 10 19 20 19s18-7 20-19'/%3E%3Cpath d='M18 42c7 5 21 5 28 0' opacity='.7'/%3E%3C/g%3E%3Cpath d='M29 20c2-6 9-8 13-4 4 3 4 8 2 12-2 3-6 5-10 5l-8 1 3-5c-1-3-1-6 0-9z' fill='%23f4f1ea'/%3E%3Cpath d='M43 17l6-1-5 4z' fill='%23f4f1ea'/%3E%3C/svg%3E">
 <script>
 /* 首屏前先套用皮肤，避免闪一下默认主题 */
 (function(){
   try{
-    var s = JSON.parse(localStorage.getItem('ciyue.cet4.v2'));
+    var s = null;
+    try{ s = JSON.parse(localStorage.getItem('wordnest.v1') || 'null'); }catch(e){}
+    if(!s){ try{ s = JSON.parse(localStorage.getItem('ciyue.cet4.v2')); }catch(e){} }
     var st = (s && s.settings) || {};
     var lk = st.look || {};
     var skins = ['paper','night','sepia'], accents = ['vermilion','indigo','forest','amber','plum','ink'];
@@ -961,6 +963,262 @@ html[data-skin="night"] .swatch[data-value="amber"] svg{color:#1c1b18}
   *,*::before,*::after{animation:none!important;transition:none!important}
   html{scroll-behavior:auto}
 }
+
+/* ============================================================
+   v1.9 新增
+   ============================================================ */
+/* N1：任何带 hidden 的元素都必须真正隐藏（之前 .flash-speak-row{display:flex} 覆盖了它） */
+[hidden]{display:none!important}
+
+/* 首页：今日语境卡（「巢」：句子是窝，词是飞回来的鸟） */
+.today-ctx{
+  position:relative;margin-top:18px;padding:16px 18px 14px;overflow:hidden;
+  border:1px solid var(--line-strong);border-radius:var(--radius-lg);
+  background:radial-gradient(130% 100% at 50% 135%, var(--accent-soft) 0%, transparent 62%), var(--surface);
+}
+.today-ctx::after{
+  content:"";position:absolute;left:8%;right:8%;bottom:-30px;height:60px;pointer-events:none;
+  border-radius:0 0 50% 50% / 0 0 100% 100%;
+  border-bottom:2px dashed var(--accent-soft-2);opacity:.9;
+}
+.tc-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.tc-eyebrow{font-size:10.5px;letter-spacing:.14em;font-weight:700;color:var(--accent-deep);text-transform:uppercase}
+.tc-sentence{font-family:var(--serif);font-size:clamp(16px,1.6vw,19px);line-height:1.7;margin:10px 0 6px;color:var(--ink)}
+.tc-sentence .ctx-blank{
+  min-width:84px;border-bottom:3px solid var(--accent);border-radius:0 0 50% 50% / 0 0 14px 14px;
+  background:linear-gradient(180deg,transparent 52%,var(--accent-soft) 52%);padding:0 10px;margin:0 2px;
+}
+.tc-src{font-size:11px;color:var(--muted-2);letter-spacing:.03em}
+.tc-foot{position:relative;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px}
+.tc-foot .tiny{color:var(--muted);font-size:11.5px}
+.tc-empty{font-size:13px;color:var(--muted);margin:8px 0 0}
+
+/* 语境卡正面：三级提示（L2 默认 / L3 四选一） */
+.flash-front.is-ctx{justify-content:flex-start;padding-top:52px;overflow-y:auto}
+.ctx-hint{width:100%;max-width:460px;margin:14px auto 0;display:flex;flex-direction:column;align-items:center;gap:8px}
+.ctx-hint-line{font-size:12.5px;color:var(--ink-2);line-height:1.6}
+.ctx-hint-line b{font-family:var(--word-font);font-size:15px;letter-spacing:.05em;color:var(--ink);margin:0 2px}
+.ctx-hint-line .ch-tag{display:inline-block;font-family:var(--mono);font-size:10.5px;color:var(--ink-2);border:1px solid var(--line-strong);border-radius:4px;padding:1px 6px;margin-right:6px}
+.ctx-hint-opts{display:grid;grid-template-columns:1fr 1fr;gap:8px;width:100%}
+.hint-opt{font:inherit;font-size:12.5px;line-height:1.4;text-align:left;padding:9px 11px;border-radius:var(--radius-sm);border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);cursor:pointer;transition:.15s}
+.hint-opt:hover{border-color:var(--accent);color:var(--accent-deep)}
+.hint-opt.ok{border-color:var(--ok);background:var(--ok-soft);color:var(--ok);font-weight:600}
+.hint-opt.bad{border-color:var(--bad);background:var(--bad-soft);color:var(--bad)}
+.hint-opt.dim{opacity:.5}
+.hint-opt:disabled{cursor:default}
+.ctx-hint-tip{font-size:11px;color:var(--muted);min-height:16px}
+.ctx-hint-tip.ok{color:var(--ok)}
+.ctx-hint-tip.bad{color:var(--bad)}
+
+/* 体验 7：记忆提示改成实心按钮 */
+.btn.mnemo-add{margin-top:10px;border-bottom:1px solid var(--line-strong);color:var(--ink-2);font-size:12px}
+.btn.mnemo-add:hover{border-color:var(--accent);color:var(--accent-deep)}
+.flash-more-hint{margin-top:14px;text-align:left}
+
+/* H4：误点撤销 */
+.undo-row{display:flex;justify-content:center;margin-top:10px}
+.undo-btn{font:inherit;font-size:11.5px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 12px;background:var(--surface);cursor:pointer;transition:.15s}
+.undo-btn:hover{color:var(--accent-deep);border-color:var(--accent)}
+
+/* 结果页：记忆策略卡 */
+.result-stats.four{grid-template-columns:repeat(4,1fr)}
+.strategy-card{margin-top:22px;text-align:left;background:var(--surface-2);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:var(--radius-sm);padding:14px 16px}
+.strategy-card .sc-eyebrow{font-size:10px;letter-spacing:.14em;font-weight:700;color:var(--accent-deep);text-transform:uppercase}
+.strategy-card h4{margin:4px 0 6px;font-family:var(--cn-serif);font-size:15px;letter-spacing:.03em}
+.strategy-card p{margin:0;font-size:12.5px;line-height:1.7;color:var(--ink-2);text-align:left}
+.strategy-card .sc-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px}
+.strategy-card .sc-count{font-family:var(--mono);font-size:10.5px;color:var(--muted-2)}
+
+/* 设置页：为什么这么练（12 条） */
+.why-item{border-bottom:1px solid var(--line);padding:10px 0}
+.why-item:last-child{border-bottom:0}
+.why-item summary{cursor:pointer;list-style:none;display:flex;align-items:baseline;gap:8px;font-size:13px;font-weight:600}
+.why-item summary::-webkit-details-marker{display:none}
+.why-item summary .why-no{font-family:var(--serif);color:var(--accent-deep);min-width:18px}
+.why-item p{margin:6px 0 0 26px;font-size:12px;color:var(--ink-2);line-height:1.7}
+.why-card .card-title{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px}
+.why-card .card-title b{font-family:var(--cn-serif);font-size:15px;letter-spacing:.04em}
+.why-card .card-title span{font-size:11px;color:var(--muted)}
+
+/* 首页：目标/计划收成一条细线（体验 1） */
+.goal-card.compact{padding:10px 14px;margin-top:10px;background:transparent;border-style:dashed}
+.goal-card.compact .goal-badge{width:28px;height:28px}
+.goal-card.compact .goal-badge svg{width:15px;height:15px}
+.goal-card.compact .goal-title{margin:0;font-size:13px;font-weight:600}
+.goal-card.compact .goal-meta{margin-top:4px;gap:12px}
+.goal-card.compact .goal-bar{margin:6px 0 4px}
+
+/* 首次引导 */
+.ob-wrap{padding:2px 0}
+.ob-dots{display:flex;gap:6px;margin-bottom:12px}
+.ob-dots i{width:22px;height:3px;border-radius:3px;background:var(--line);display:block}
+.ob-dots i.on{background:var(--accent)}
+.ob-lead{font-size:13.5px;color:var(--ink-2);line-height:1.7;margin:6px 0 12px}
+.ob-options{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.ob-opt{padding:11px 12px;border:1px solid var(--line-strong);border-radius:var(--radius-sm);text-align:left;background:var(--surface);cursor:pointer;transition:.15s}
+.ob-opt:hover{border-color:var(--accent)}
+.ob-opt.active{border-color:var(--accent);background:var(--accent-soft)}
+.ob-opt b{display:block;font-size:14px}
+.ob-opt span{display:block;font-size:11px;color:var(--muted);margin-top:2px}
+.ob-more{display:flex;align-items:center;justify-content:space-between;margin-top:16px}
+.ob-skip{font-size:12px;color:var(--muted);text-decoration:underline}
+
+/* 统计口径脚注 */
+.stats-note{font-size:11.5px;color:var(--muted);line-height:1.7;margin:10px 2px 0}
+
+/* 首页今日进度小条（合并原来重复的三处数据） */
+.today-sub .ts-sep{margin:0 6px;color:var(--muted-2)}
+
+@media (max-width: 640px){
+  .ctx-hint-opts{grid-template-columns:1fr}
+  .ob-options{grid-template-columns:1fr}
+  .result-stats.four{grid-template-columns:repeat(2,1fr)}
+  .result-stats.four div:nth-child(2){border-right:0}
+  .result-stats.four div:nth-child(1),.result-stats.four div:nth-child(2){border-bottom:1px solid var(--line)}
+}
+
+/* ============================================================
+   v2.0 新增：CET-4 词库包 / 触屏提示 / 引导遮罩
+   ============================================================ */
+/* P2：桌面给键盘提示，触屏（或窄屏）换成「点卡片翻面 · 点下方按钮判定」 */
+.hint-touch{display:none}
+@media (hover: none), (pointer: coarse){
+  .hint-kbd{display:none}
+  .hint-touch{display:inline}
+  #kbd-row{display:none!important}
+  .kbd-tip{display:none!important}
+}
+@media (max-width: 900px){
+  .today-note{display:block;margin-left:0;width:100%;text-align:left}
+  .hint-kbd{display:none}
+  .hint-touch{display:inline}
+  #kbd-row{display:none!important}
+  .kbd-tip{display:none!important}
+}
+
+/* 引导弹窗：背景遮罩加深 + 模糊，注意力只留在弹窗上 */
+.modal-backdrop.deep{background:rgba(15,13,10,.74);backdrop-filter:blur(8px) saturate(.85);-webkit-backdrop-filter:blur(8px) saturate(.85)}
+.modal-backdrop.deep .modal{box-shadow:0 24px 70px rgba(0,0,0,.32),0 0 0 1px rgba(255,255,255,.06)}
+
+/* CET-4 大纲词库包：词库页横幅 + 设置行 */
+.pack-banner{display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap;margin:0 0 14px;padding:12px 14px;border:1px dashed var(--line-strong);border-radius:var(--radius-sm);background:var(--surface-2)}
+.pack-banner .pb-text{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1 1 240px}
+.pack-banner b{font-size:13px}
+.pack-banner span{font-size:11.5px;color:var(--muted);line-height:1.6}
+.pack-actions{display:flex;align-items:center;gap:8px;flex:none}
+.pack-on{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--ok);font-weight:600;white-space:nowrap}
+.pack-on svg{width:14px;height:14px}
+@media (max-width: 520px){
+  .pack-banner{align-items:stretch}
+  .pack-banner .btn{width:100%}
+}
+
+/* v2.0：触屏 / 窄屏下把常用小按钮抬高到好点的高度（≥40–44px） */
+@media (hover: none), (pointer: coarse), (max-width: 900px){
+  .btn.sm{min-height:40px}
+  .flash-speak{min-height:44px;padding:8px 20px}
+  .modal-close{width:36px;height:36px}
+  .undo-btn{min-height:36px;padding:6px 14px}
+  .mnemo-edit{min-height:32px;padding:5px 10px}
+}
+
+/* ============================================================
+   v2.0 手机端打磨：词库页顶部压缩 + 测验配置竖排
+   ============================================================ */
+@media (max-width: 640px){
+  /* 拖拽框：手机没法拖文件，压成一行（标题 + 选择文件），不占半屏 */
+  .dropzone{flex-wrap:nowrap;align-items:center;gap:8px;margin:10px 0 12px;padding:8px 10px 8px 12px}
+  .dropzone-icon{display:none}
+  .dropzone-text{flex:1 1 auto;min-width:0}
+  .dropzone-text b{font-size:13px;line-height:1.35;margin:0}
+  .dropzone-text span{display:none}
+  .dropzone .btn{width:auto;flex:none;min-height:40px;padding:6px 12px;font-size:12.5px;white-space:nowrap}
+  /* 词库包横幅：只留一行标题 + 右侧按钮，说明文案在设置页里都有 */
+  .pack-banner{align-items:center;padding:9px 10px 9px 12px;gap:6px 10px;margin-bottom:12px}
+  .pack-banner .pb-text{flex:1 1 140px}
+  .pack-banner b{font-size:12.5px;line-height:1.4}
+  .pack-banner span{display:none}
+  .pack-banner .pack-actions{flex:none}
+  .pack-banner .btn{width:auto;min-height:40px;padding:6px 12px;font-size:12.5px;white-space:nowrap}
+  /* 工具条：搜索框一行；「导出备份」手机上收进设置页（那里已有「导出全部数据」），剩两个按钮并排 */
+  .lib-toolbar{gap:6px;margin-bottom:8px}
+  #lib-export{display:none}
+  .lib-toolbar > .btn{flex:1 1 0;min-height:40px;padding:6px 8px;font-size:12.5px}
+  /* 列表头：两段文字纵向排，不再左右挤成一团；长提示隐藏（词条详情里每个状态都有说明） */
+  .list-head{flex-direction:column;align-items:flex-start;gap:2px;margin:4px 0 8px}
+  .list-head .tiny{display:none}
+  .lib-tool-row{gap:6px;margin-bottom:2px}
+  .chip-row{padding-bottom:8px}
+  .filter-chip{height:32px}
+  /* 测验配置：标签在上、选项整行在下，避免选项挤成 2×2、说明被压成四行 */
+  .config-card{padding:2px 16px}
+  .config-row{flex-direction:column;align-items:stretch;gap:8px;padding:12px 0}
+  .config-row .seg{width:100%;justify-content:flex-start;flex-wrap:nowrap}
+  .config-row .seg button{flex:1 1 0;justify-content:center;height:36px}
+}
+
+/* ============================================================
+   v2.1「巢」视觉主线 —— 句子是巢，词是飞出去的鸟；复习，就是把它叼回巢。
+   B1 巢形标志 / B2 归巢架 / B3 归巢轨迹 / B4 结果页归巢
+   全部内联 SVG + CSS 变量，不依赖图片、字体或网络资源；三套皮肤通用。
+   ============================================================ */
+
+/* ---------- B1 品牌标志：巢 + 小鸟 ---------- */
+.brand-mark{overflow:hidden}
+.brand-mark svg{width:76%;height:76%;display:block}
+.brand-mark .bm-eye{fill:var(--btn-ink)}
+.mobile-brand .brand-mark svg{width:78%;height:78%}
+
+/* ---------- B2 归巢架：书架上方停着已学的小鸟 ---------- */
+.nest-branch{position:relative;display:flex;align-items:flex-end;justify-content:flex-end;height:30px;margin:4px 8px -6px;padding:0 2px}
+.nest-branch .nb-line{position:absolute;left:0;right:0;bottom:3px;width:100%;height:14px;color:var(--line-strong)}
+.nest-branch .nb-line path{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round}
+.nb-birds{position:relative;display:flex;align-items:flex-end;gap:5px;max-width:100%;overflow:hidden;padding:0 2px 3px}
+.nb-bird{width:13px;height:13px;flex:none;color:var(--accent);transform-origin:50% 100%}
+.nb-bird:nth-child(3n){transform:translateY(-1px) scale(.88)}
+.nb-bird:nth-child(4n+1){transform:translateY(1px) scale(.94)}
+.nb-bird.hollow{color:var(--line-strong)}
+.nb-empty{position:relative;font-size:10.5px;color:var(--muted);padding-bottom:5px;letter-spacing:.02em;white-space:nowrap}
+.nb-more{position:relative;font-family:var(--mono);font-size:10px;color:var(--accent-deep);padding-bottom:6px}
+
+/* 书脊顶部：巢口弧线（代替原来的直线压痕） */
+.spine::before{left:8px;right:8px;top:8px;height:9px;background:none;border:1px solid rgba(255,255,255,.45);border-bottom:0;border-radius:50% 50% 0 0 / 100% 100% 0 0}
+.spine.notebook::before{border-color:rgba(0,0,0,.22)}
+
+/* 右端书挡 → 一只盛着蛋的巢 */
+.bookend{width:34px;height:32px;margin-left:0;background:none;border-radius:0;opacity:1;display:flex;align-items:flex-end;justify-content:center;flex:none}
+.bookend::after{display:none}
+.bookend svg{width:34px;height:32px;display:block;color:var(--btn-ink)}
+
+/* ---------- B3 归巢轨迹：刻度 → 小鸟 ---------- */
+.lp-track{align-items:flex-end;height:44px;padding:2px 4px 3px;border-bottom-color:var(--line-strong)}
+.lp-tick{width:13px;height:13px;flex:none;display:flex;align-items:center;justify-content:center;background:transparent;border:0;border-radius:0;transform:none;transition:.3s;color:var(--accent-deep)}
+.lp-tick svg{width:13px;height:13px;display:block;overflow:visible}
+.lp-tick.done{background:transparent;border:0;transform:none}
+.lp-tick.cur{width:16px;height:16px;background:transparent;border:0;transform:none;animation:none;color:var(--accent)}
+.lp-tick.cur svg{width:16px;height:16px;animation:birdBob 1.7s ease-in-out infinite}
+.lp-tick.cur::after{display:none}
+@keyframes wingFlap{0%,100%{transform:rotate(8deg) scaleY(1)}50%{transform:rotate(-22deg) scaleY(.55) translate(-1px,-2px)}}
+@keyframes birdBob{0%,100%{translate:0 0}50%{translate:0 -3px}}
+.lp-done{top:-22px}
+
+/* ---------- B4 结果页：小鸟飞回巢 ---------- */
+.result-orb.nest{width:132px;height:88px;border-radius:0;background:transparent;border:0;margin:0 auto 10px;color:var(--accent);overflow:visible}
+.result-orb.nest svg{width:100%;height:100%;display:block}
+.result-nest{font-family:var(--cn-serif);font-size:17px;color:var(--ink);margin:0 0 6px !important;letter-spacing:.04em}
+.result-nest b{font-family:var(--serif);font-size:23px;color:var(--accent);margin:0 3px;font-weight:600}
+.result-card .result-nest{color:var(--ink)}
+
+/* 窄屏：小鸟和轨迹更紧凑，60 只也排得下 */
+@media (max-width: 900px){
+  .lp-tick,.lp-tick svg{width:5px;height:5px}
+  .lp-tick.cur,.lp-tick.cur svg{width:6px;height:6px}
+  .nest-branch{height:26px;margin:2px 4px -6px}
+  .nb-bird{width:12px;height:12px}
+  .bookend{width:28px;height:27px}
+  .bookend svg{width:28px;height:27px}
+  .result-orb.nest{width:118px;height:80px}
+}
 </style>
 </head>
 <body>
@@ -968,7 +1226,14 @@ html[data-skin="night"] .swatch[data-value="amber"] svg{color:#1c1b18}
   <!-- ================= 侧边栏 ================= -->
   <aside class="sidebar">
     <button class="brand" data-view="home" aria-label="回到今日">
-      <span class="brand-mark">词</span>
+      <span class="brand-mark"><svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+  <path d="M4.5 17.6c.6 5.6 5.5 9.6 11.5 9.6s10.9-4 11.5-9.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+  <path d="M8.2 20.4c3.2 2.5 12.4 2.5 15.6 0M10 23.9c3.4 1.5 8.6 1.5 12 0" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".72"/>
+  <path d="M6 17.2l2.8-2.4M26 17.2l-2.8-2.4M10.8 15.4l-1.4-2.6M21.2 15.4l1.4-2.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".8"/>
+  <path d="M14.8 8.6c.9-2.4 3.9-3.3 5.8-1.9 1.6 1.2 2 3.3 1 5-.9 1.6-2.7 2.5-4.7 2.6l-4 .3 1.3-2.4c0-1.3.1-2.5.6-3.6z" fill="currentColor"/>
+  <circle class="bm-eye" cx="19.1" cy="8" r=".85"/>
+  <path d="M21.6 7.2l2.7-.5-2.2 1.7z" fill="currentColor"/>
+</svg></span>
       <span class="brand-text"><b>词巢</b><i>WordNest · CET-4</i></span>
     </button>
     <nav class="nav" id="side-nav" aria-label="主导航">
@@ -981,7 +1246,7 @@ html[data-skin="night"] .swatch[data-value="amber"] svg{color:#1c1b18}
     <div class="sidebar-tip">
       <div class="tip-top"><div class="tip-ring"><span id="side-day">1</span><small id="side-total">/15 天</small></div><span class="tip-chip" id="side-chip">冲刺中</span></div>
       <p id="side-tip">按 15 天计划推进，今天先攻一小批。</p>
-      <button class="link-btn" id="side-plan" style="margin-top:8px">查看冲刺计划 →</button>
+      <button class="link-btn" id="side-plan" style="margin-top:8px">查看学习计划 →</button>
     </div>
     <div class="sidebar-foot">数据只存在本机浏览器</div>
   </aside>
@@ -991,7 +1256,14 @@ html[data-skin="night"] .swatch[data-value="amber"] svg{color:#1c1b18}
     <header class="topbar">
       <div class="topbar-left">
         <div class="mobile-brand">
-          <span class="brand-mark">词</span><b>词巢</b>
+          <span class="brand-mark"><svg viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+  <path d="M4.5 17.6c.6 5.6 5.5 9.6 11.5 9.6s10.9-4 11.5-9.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+  <path d="M8.2 20.4c3.2 2.5 12.4 2.5 15.6 0M10 23.9c3.4 1.5 8.6 1.5 12 0" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity=".72"/>
+  <path d="M6 17.2l2.8-2.4M26 17.2l-2.8-2.4M10.8 15.4l-1.4-2.6M21.2 15.4l1.4-2.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".8"/>
+  <path d="M14.8 8.6c.9-2.4 3.9-3.3 5.8-1.9 1.6 1.2 2 3.3 1 5-.9 1.6-2.7 2.5-4.7 2.6l-4 .3 1.3-2.4c0-1.3.1-2.5.6-3.6z" fill="currentColor"/>
+  <circle class="bm-eye" cx="19.1" cy="8" r=".85"/>
+  <path d="M21.6 7.2l2.7-.5-2.2 1.7z" fill="currentColor"/>
+</svg></span><b>词巢</b>
         </div>
         <div class="topbar-title">
           <div class="page-title" id="page-title">今日</div>

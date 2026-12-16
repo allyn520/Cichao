@@ -1,8 +1,9 @@
-# 构建缓存（有道抓取结果，约 520KB，不入库）
-_build/dict_cache.json
-
-# 旧版成品存档
+# 旧版成品与旧脚本存档（不入库）
 _build/backup/
+
+# ECDICT 原始词典（约 66MB，需要时自行下载，不入库）
+_build/ecdict.csv
+ecdict.csv
 
 # 本机学习进度备份
 backup.json
