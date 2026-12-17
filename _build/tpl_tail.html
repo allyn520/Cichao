@@ -111,18 +111,128 @@ function currentDeckOrder(){
   DECKS.forEach(d => { if(!ids.includes(d.id)) ids.push(d.id); });
   return ids;
 }
+/* v2.3 A：拖拽 / 键盘共用的书架重排。
+   place = 'before' | 'after'（相对 targetId）；只写 state.deckOrder，沿用 v2.2 D 的白名单/备份/恢复默认。 */
+function reorderDeck(sourceId, targetId, place, opts){
+  opts = opts || {};
+  const vis = visibleDecks().map(d => d.id);
+  if(!vis.includes(sourceId) || !vis.includes(targetId) || sourceId === targetId) return false;
+  const from = vis.indexOf(sourceId);
+  const next = vis.slice();
+  next.splice(from, 1);
+  let idx = next.indexOf(targetId);
+  if(idx < 0) return false;
+  if(place === 'after') idx += 1;
+  next.splice(idx, 0, sourceId);
+  if(next.join('|') === vis.join('|')) return false;
+  const newPos = next.indexOf(sourceId);
+  let rects = null;
+  if(opts.animate !== false && $('#deck-grid')){
+    rects = {};
+    $$('#deck-grid .spine-unit').forEach(u => {
+      const card = u.querySelector('[data-deck-card]');
+      if(card) rects[card.dataset.deckCard] = u.getBoundingClientRect();
+    });
+  }
+  const out = next.slice();
+  DECKS.forEach(d => { if(!out.includes(d.id)) out.push(d.id); });
+  state.deckOrder = out.slice(0, 9);
+  save();
+  if($('#deck-grid')) renderShelf({ flipFrom: rects });
+  if(opts.focus){
+    const moved = $(`#deck-grid [data-deck-card="${sourceId}"]`);
+    if(moved){ try{ moved.focus({ preventScroll: true }); }catch(e){} }
+  }
+  if(opts.announce){
+    const dk = deckById(sourceId);
+    toast(`${dk ? dk.name : sourceId}已移到第 ${newPos + 1} 位`);
+  }
+  return true;
+}
+/* 键盘兜底：Alt+← / Alt+→ 把聚焦的书本左/右移一位，结果通过 toast（aria-live）播报 */
 function moveDeck(deckId, dir){
   const vis = visibleDecks().map(d => d.id);
   const i = vis.indexOf(deckId), j = i + dir;
-  if(i < 0 || j < 0 || j >= vis.length) return;
-  const swapped = vis.slice();
-  [swapped[i], swapped[j]] = [swapped[j], swapped[i]];
-  DECKS.forEach(d => { if(!swapped.includes(d.id)) swapped.push(d.id); });
-  state.deckOrder = swapped.slice(0, 9);
-  save();
-  if($('#deck-grid')) renderShelf();
-  const nextBtn = $(`#deck-grid [data-deck-id="${deckId}"][data-deck-move="${dir < 0 ? 'up' : 'down'}"]`);
-  if(nextBtn && !nextBtn.disabled){ try{ nextBtn.focus({ preventScroll: true }); }catch(e){} }
+  if(i < 0 || j < 0 || j >= vis.length) return false;
+  return reorderDeck(deckId, vis[j], dir < 0 ? 'before' : 'after', { animate:true, focus:true, announce:true });
+}
+
+function openDeckLibrary(deckId){
+  lib.deck = deckId; lib.status = 'all'; lib.letter = 'all'; lib.sort = 'az'; lib.limit = 60; lib.q = '';
+  const si = $('#lib-search'); if(si) si.value = '';
+  go('library');
+}
+/* v2.3 A：书架拖拽状态（桌面 HTML5 Drag & Drop + 触屏 250ms 长按 Pointer Events） */
+const deckDrag = {
+  active:false, sourceId:'', mouseDown:null, suppressClickUntil:0,
+  touch:null, longTimer:null, dropTarget:null, touchMoveBlock:null,
+  dragStart:null, draggedFar:false
+};
+function clearDropIndicator(){
+  $$('#deck-grid .spine-unit.drop-before,#deck-grid .spine-unit.drop-after').forEach(u => u.classList.remove('drop-before', 'drop-after'));
+  deckDrag.dropTarget = null;
+}
+function setDropIndicator(unit, place){
+  if(!unit) { clearDropIndicator(); return; }
+  $$('#deck-grid .spine-unit.drop-before,#deck-grid .spine-unit.drop-after').forEach(u => {
+    if(u !== unit) u.classList.remove('drop-before', 'drop-after');
+  });
+  unit.classList.toggle('drop-before', place === 'before');
+  unit.classList.toggle('drop-after', place === 'after');
+  deckDrag.dropTarget = { targetId: unit.dataset.deckUnit, place };
+}
+function clearShelfDragStyles(){
+  $$('#deck-grid .spine.dragging').forEach(el => el.classList.remove('dragging'));
+  $$('#deck-grid .shelf.dragging-active').forEach(el => el.classList.remove('dragging-active'));
+  $$('#deck-grid .spine-unit.reordering').forEach(el => { el.classList.remove('reordering'); el.style.transition = ''; el.style.transform = ''; });
+  clearDropIndicator();
+}
+function cleanupShelfDrag(){
+  clearTimeout(deckDrag.longTimer); deckDrag.longTimer = null;
+  if(deckDrag.touchMoveBlock){
+    document.removeEventListener('touchmove', deckDrag.touchMoveBlock, { passive:false });
+    deckDrag.touchMoveBlock = null;
+  }
+  if(deckDrag.touch && deckDrag.touch.el){
+    try{ deckDrag.touch.el.releasePointerCapture(deckDrag.touch.pointerId); }catch(e){}
+  }
+  deckDrag.touch = null;
+  deckDrag.active = false;
+  deckDrag.sourceId = '';
+  deckDrag.mouseDown = null;
+  deckDrag.dragStart = null;
+  deckDrag.draggedFar = false;
+  clearShelfDragStyles();
+}
+function activateTouchDrag(){
+  const t = deckDrag.touch;
+  if(!t || t.active) return;
+  t.active = true;
+  deckDrag.active = true;
+  deckDrag.sourceId = t.deckId;
+  try{ t.el.setPointerCapture(t.pointerId); }catch(e){}
+  t.el.classList.add('dragging');
+  const shelf = t.el.closest('.shelf');
+  if(shelf) shelf.classList.add('dragging-active');
+  try{ navigator.vibrate && navigator.vibrate(15); }catch(e){}
+  deckDrag.touchMoveBlock = ev => {
+    if(deckDrag.touch && deckDrag.touch.active){ try{ ev.preventDefault(); }catch(e){} }
+  };
+  document.addEventListener('touchmove', deckDrag.touchMoveBlock, { passive:false });
+}
+function updateTouchIndicator(x, y){
+  const shelf = $('#deck-grid .shelf');
+  if(shelf){
+    const sr = shelf.getBoundingClientRect();
+    if(x < sr.left + 34) shelf.scrollLeft -= 14;
+    else if(x > sr.right - 34) shelf.scrollLeft += 14;
+  }
+  const el = document.elementFromPoint(x, y);
+  const unit = el && el.closest ? el.closest('#deck-grid .spine-unit') : null;
+  if(!unit || unit.dataset.deckUnit === deckDrag.sourceId){ clearDropIndicator(); return; }
+  const r = unit.getBoundingClientRect();
+  const place = x < r.left + r.width / 2 ? 'before' : 'after';
+  setDropIndicator(unit, place);
 }
 /* 触屏设备（手机 / 平板）判定：用来把「空格 / ← →」的键盘提示换成触屏文案 */
 function isCoarsePointer(){
@@ -957,8 +1067,10 @@ function startTodayContext(pick){
 /* 书架：每本「书」是一个词库，底部亮色是已学比例；v2.1 上方一根树枝，停着已学的小鸟 */
 const NB_BIRD_PATH = 'M2.2 11.6 4.9 9.8C3.9 8.9 4.4 6.6 6.8 6.3 7.1 4.5 8.6 3.4 10.2 3.9 11.6 4.3 12.3 5.5 12.1 6.6L14.2 6.1 12.1 7.9C11.6 9.9 9.9 11.3 7.7 11.3 6.4 11.3 5.2 10.8 4.6 10.3L2.1 12.1Z';
 const NEST_BOOKEND = '<svg viewBox="0 0 40 32" aria-hidden="true" focusable="false"><path d="M4 15.5c1 8.6 7.5 13.7 16 13.7s15-5.1 16-13.7" fill="currentColor"/><path d="M8.5 19.6c6 3.2 18 3.2 23 0M11.5 24c4.6 2 12.4 2 17 0" fill="none" stroke="var(--bg)" stroke-width="1.5" stroke-linecap="round" opacity=".55"/><path d="M2.5 15.2c4-2.6 8.4-3.6 12.2-3.2M37.5 15.2c-4-2.6-8.4-3.6-12.2-3.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><ellipse cx="20" cy="10.5" rx="4.2" ry="5.2" fill="var(--surface)" stroke="currentColor" stroke-width="1.6"/><circle cx="21.4" cy="9.4" r=".8" fill="currentColor"/></svg>';
-function renderShelf(){
+function renderShelf(opts){
   const decks = visibleDecks();
+  const hintEl = $('#shelf-hint');
+  if(hintEl) hintEl.textContent = isCoarsePointer() ? '长按书本拖动排序' : '拖动书本调整顺序';
   const heights = [176, 152, 166, 142, 158, 182, 148, 162];
   const maxN = Math.max(1, ...decks.map(d => allCache.filter(c => deckOf(c) === d.id).length));
   /* B2：归巢架 —— 已学单词按数量停在树枝上（最多画 18 只，其余折成 +N） */
@@ -982,19 +1094,38 @@ function renderShelf(){
     const done = cards.filter(c => seen(c.id)).length;
     const p = cards.length ? Math.round(done / cards.length * 100) : 0;
     const w = Math.round(44 + 46 * Math.log10(1 + cards.length) / Math.log10(1 + maxN));
-    const canUp = i > 0, canDown = i < decks.length - 1;
     return `<div class="spine-unit" data-deck-unit="${d.id}" style="--w:${w}px">
-      <div class="spine-moves" role="group" aria-label="${escAttr(d.name)} 排序">
-        <button type="button" class="spine-move" data-deck-move="up" data-deck-id="${d.id}" aria-label="把《${escAttr(d.name)}》上移" title="上移"${canUp ? '' : ' disabled'}>↑</button>
-        <button type="button" class="spine-move" data-deck-move="down" data-deck-id="${d.id}" aria-label="把《${escAttr(d.name)}》下移" title="下移"${canDown ? '' : ' disabled'}>↓</button>
-      </div>
-      <button class="spine ${d.id === 'mine' ? 'notebook' : ''}" data-deck-card="${d.id}" style="--spine:${d.color};--h:${heights[i % heights.length]}px;--w:${w}px" title="${d.name} · ${d.desc} · 已学 ${done}/${cards.length}" aria-label="${d.name}，${cards.length} 词，已学 ${done}">
+      <button type="button" class="spine ${d.id === 'mine' ? 'notebook' : ''}" data-deck-card="${d.id}" draggable="true" style="--spine:${d.color};--h:${heights[i % heights.length]}px;--w:${w}px" title="${d.name} · ${d.desc} · 已学 ${done}/${cards.length} · 拖动调整顺序" aria-label="${d.name}，${cards.length} 词，已学 ${done}，第 ${i + 1} 位，共 ${decks.length} 位。Alt 加左右方向键可调整顺序">
         <span class="spine-name">${d.name}</span>
         <span class="spine-count">${done}<em>/${cards.length}</em></span>
         <i class="spine-fill" style="height:${p}%"></i>
       </button>
     </div>`;
   }).join('')}<i class="bookend" aria-hidden="true">${NEST_BOOKEND}</i></div><div class="shelf-plank" aria-hidden="true"></div>`;
+  /* v2.3 A：重排后的让位动画（FLIP，尊重减少动态偏好） */
+  if(opts && opts.flipFrom && $('#deck-grid')){
+    let reduce = false;
+    try{ reduce = matchMedia('(prefers-reduced-motion: reduce)').matches; }catch(e){}
+    if(!reduce){
+      $$('#deck-grid .spine-unit').forEach(u => {
+        const card = u.querySelector('[data-deck-card]');
+        if(!card) return;
+        const old = opts.flipFrom[card.dataset.deckCard];
+        if(!old) return;
+        const now = u.getBoundingClientRect();
+        const dx = old.left - now.left;
+        if(Math.abs(dx) < 1) return;
+        u.classList.add('reordering');
+        u.style.transition = 'none';
+        u.style.transform = `translateX(${dx}px)`;
+        requestAnimationFrame(() => {
+          u.style.transition = 'transform .26s cubic-bezier(.2,.7,.2,1)';
+          u.style.transform = '';
+          setTimeout(() => { u.classList.remove('reordering'); u.style.transition = ''; u.style.transform = ''; }, 300);
+        });
+      });
+    }
+  }
 }
 
 /* 目标计划收成一条细线：只显示进度与「调整」链接，不再放第二个主按钮（体验 1/2） */
@@ -3085,7 +3216,7 @@ function renderSettings(){
 
     <div class="settings-card">
       <div class="setting-row">
-        <div class="setting-info"><b>书架顺序</b><span>首页书架上每本书的顶部有 ↑ ↓ 小按钮，可移动位置把常看的书放到前面。</span></div>
+        <div class="setting-info"><b>书架顺序</b><span>首页直接拖动书本调整顺序（手机长按后拖动）；键盘聚焦书脊后按 Alt + ← / → 也能移动。点书脊仍进入对应词库。</span></div>
         <button class="btn ghost sm" data-act="reset-deck-order">恢复书架默认顺序</button>
       </div>
       <div class="setting-row">
@@ -4109,20 +4240,11 @@ function bindGlobal(){
   document.addEventListener('click', e => {
     const viewBtn = e.target.closest('[data-view]');
     if(viewBtn){ go(viewBtn.dataset.view); return; }
-    /* v2.2 D：书脊上移/下移小按钮（不触发进入词库） */
-    const deckMove = e.target.closest('[data-deck-move]');
-    if(deckMove){
-      e.preventDefault();
-      e.stopPropagation();
-      if(deckMove.disabled) return;
-      moveDeck(deckMove.dataset.deckId, deckMove.dataset.deckMove === 'up' ? -1 : 1);
-      return;
-    }
+    /* v2.2 D：书架顺序；v2.3 改为真实拖拽 / 键盘 Alt+←→，不再有 ↑↓ 小按钮 */
     const deckCard = e.target.closest('[data-deck-card]');
     if(deckCard){
-      lib.deck = deckCard.dataset.deckCard; lib.status = 'all'; lib.letter = 'all'; lib.sort = 'az'; lib.limit = 60; lib.q = '';
-      const si = $('#lib-search'); if(si) si.value = '';
-      go('library'); return;
+      if(Date.now() < deckDrag.suppressClickUntil){ e.preventDefault(); e.stopPropagation(); return; }
+      openDeckLibrary(deckCard.dataset.deckCard); return;
     }
     const planStart = e.target.closest('[data-plan-start]');
     if(planStart){ startPlanDay(Number(planStart.dataset.planStart)); return; }
@@ -4138,6 +4260,123 @@ function bindGlobal(){
     const cardRow = e.target.closest('[data-card-id],[data-detail]');
     if(cardRow){ openDetail(cardRow.dataset.cardId || cardRow.dataset.detail); return; }
     if(!e.target.closest('#style-pop-root') && !e.target.closest('#style-btn')) toggleStylePop(false);
+  });
+  /* v2.3 A：书架真实拖拽（桌面 HTML5 Drag & Drop + 触屏 250ms 长按 Pointer Events） */
+  document.addEventListener('pointerdown', e => {
+    if(currentView !== 'home' || isModalOpen()) return;
+    const card = e.target.closest && e.target.closest('#deck-grid [data-deck-card]');
+    if(!card) return;
+    if(e.pointerType === 'touch' || e.pointerType === 'pen'){
+      if(deckDrag.touch) cleanupShelfDrag();
+      const t = { pointerId:e.pointerId, deckId:card.dataset.deckCard, el:card, startX:e.clientX, startY:e.clientY, active:false };
+      deckDrag.touch = t;
+      clearTimeout(deckDrag.longTimer);
+      deckDrag.longTimer = setTimeout(() => { if(deckDrag.touch === t) activateTouchDrag(); }, 250);
+    }else if(e.pointerType === 'mouse' && e.button === 0){
+      deckDrag.mouseDown = { deckId:card.dataset.deckCard, x:e.clientX, y:e.clientY };
+    }
+  }, { passive:true });
+  document.addEventListener('pointermove', e => {
+    const t = deckDrag.touch;
+    if(!t || e.pointerId !== t.pointerId) return;
+    if(!t.active){
+      if(Math.hypot(e.clientX - t.startX, e.clientY - t.startY) > 8){
+        clearTimeout(deckDrag.longTimer); deckDrag.longTimer = null; deckDrag.touch = null;
+      }
+      return;
+    }
+    try{ e.preventDefault(); }catch(err){}
+    updateTouchIndicator(e.clientX, e.clientY);
+  }, { passive:false });
+  document.addEventListener('pointerup', e => {
+    const t = deckDrag.touch;
+    if(e.pointerType === 'mouse') deckDrag.mouseDown = null;
+    if(!t || e.pointerId !== t.pointerId) return;
+    const wasActive = t.active, sourceId = t.deckId, drop = deckDrag.dropTarget;
+    if(wasActive){
+      deckDrag.suppressClickUntil = Date.now() + 420;
+      if(drop && drop.targetId && drop.targetId !== sourceId){
+        const targetId = drop.targetId, place = drop.place;
+        cleanupShelfDrag();
+        reorderDeck(sourceId, targetId, place, { animate:true });
+      }else{
+        cleanupShelfDrag();
+      }
+    }else{
+      clearTimeout(deckDrag.longTimer); deckDrag.longTimer = null; deckDrag.touch = null;
+    }
+  });
+  document.addEventListener('pointercancel', e => {
+    const t = deckDrag.touch;
+    if(t && e.pointerId === t.pointerId) cleanupShelfDrag();
+    if(deckDrag.mouseDown) deckDrag.mouseDown = null;
+  });
+  document.addEventListener('dragstart', e => {
+    if(currentView !== 'home' || isModalOpen()) return;
+    const card = e.target.closest && e.target.closest('#deck-grid [data-deck-card]');
+    if(!card) return;
+    /* 浏览器原生的拖拽阈值约 4px；这里另记起点，dragover 超过 5px 才算真正拖动，
+       小于 5px 松手按点击打开词库（需求 A1 的 5px 区分）。 */
+    deckDrag.active = true;
+    deckDrag.sourceId = card.dataset.deckCard;
+    deckDrag.dragStart = { x:e.clientX || 0, y:e.clientY || 0 };
+    deckDrag.draggedFar = false;
+    card.classList.add('dragging');
+    const shelf = card.closest('.shelf');
+    if(shelf) shelf.classList.add('dragging-active');
+    if(e.dataTransfer){
+      e.dataTransfer.effectAllowed = 'move';
+      try{ e.dataTransfer.setData('text/plain', deckDrag.sourceId); }catch(err){}
+    }
+  });
+  document.addEventListener('dragover', e => {
+    if(!deckDrag.active || !deckDrag.sourceId || currentView !== 'home') return;
+    if(!deckDrag.draggedFar && deckDrag.dragStart && Math.hypot(e.clientX - deckDrag.dragStart.x, e.clientY - deckDrag.dragStart.y) > 5) deckDrag.draggedFar = true;
+    const unit = e.target.closest && e.target.closest('#deck-grid .spine-unit');
+    if(!unit){ clearDropIndicator(); return; }
+    e.preventDefault();
+    if(e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    const targetId = unit.dataset.deckUnit;
+    if(targetId === deckDrag.sourceId){ clearDropIndicator(); return; }
+    const r = unit.getBoundingClientRect();
+    const place = e.clientX < r.left + r.width / 2 ? 'before' : 'after';
+    setDropIndicator(unit, place);
+  });
+  document.addEventListener('drop', e => {
+    if(!deckDrag.active || !deckDrag.sourceId) return;
+    const unit = e.target.closest && e.target.closest('#deck-grid .spine-unit');
+    if(unit){
+      e.preventDefault();
+      const sourceId = deckDrag.sourceId;
+      const targetId = unit.dataset.deckUnit;
+      const r = unit.getBoundingClientRect();
+      const place = e.clientX < r.left + r.width / 2 ? 'before' : 'after';
+      const far = deckDrag.draggedFar;
+      deckDrag.suppressClickUntil = Date.now() + 420;
+      cleanupShelfDrag();
+      if(far && targetId && targetId !== sourceId) reorderDeck(sourceId, targetId, place, { animate:true });
+      return;
+    }
+    cleanupShelfDrag();
+  });
+  document.addEventListener('dragend', e => {
+    const card = e.target.closest && e.target.closest('#deck-grid [data-deck-card]');
+    if(!card) return;
+    const wasActive = deckDrag.active, sourceId = deckDrag.sourceId, far = deckDrag.draggedFar;
+    if(wasActive) deckDrag.suppressClickUntil = Date.now() + 360;
+    cleanupShelfDrag();
+    /* 小于 5px 松手：算一次点击（不能因为浏览器原生 4px 阈值吞掉进入词库） */
+    if(wasActive && !far && sourceId && currentView === 'home' && !isModalOpen()) openDeckLibrary(sourceId);
+  });
+  /* A4：聚焦书脊后 Alt+← / Alt+→ 调整顺序，toast（aria-live）播报新位置 */
+  document.addEventListener('keydown', e => {
+    if(!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if(e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const card = e.target.closest && e.target.closest('#deck-grid [data-deck-card]');
+    if(!card || currentView !== 'home' || isModalOpen()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    moveDeck(card.dataset.deckCard, e.key === 'ArrowLeft' ? -1 : 1);
   });
   document.addEventListener('keydown', e => {
     if((e.key === 'Enter' || e.key === ' ') && e.target.matches && e.target.matches('[data-card-id][role="button"], .study-list-row')){
