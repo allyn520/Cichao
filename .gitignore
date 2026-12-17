@@ -12,6 +12,12 @@ backup.json
 .workbuddy/
 _upload/
 
+# 部署用的第二份成品拷贝（1.1MB 重复文件，不进仓库）
+_deploy/
+
+# 内部管理文档（任务书 / 审核结论 / 评测报告），不进仓库
+0?_*.md
+
 # 系统与压缩包
 .DS_Store
 Thumbs.db

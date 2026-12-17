@@ -12,7 +12,7 @@
 
 <div id="style-pop-root"></div>
 <div id="modal-root"></div>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" aria-live="polite" role="status"></div>
 
 <script>
 /* ============================================================
@@ -81,13 +81,48 @@ function packCards(){
   packCacheRows = PACK.rows;
   return packCacheCards;
 }
-/* 书架上应该出现哪些书：内置 7 本 + 已安装的词库包 + 有内容时的「我的导入」 */
+/* deckOf（v2.2 E）：词条当前所属书架 = 用户覆盖表优先，其次才是源数据里的 deck；不改 data.json / cet4_pack.json */
+function deckById(id){ return DECKS.find(d => d.id === id) || null; }
+function deckOf(card){
+  if(!card) return '';
+  const ov = state && state.deckOverrides && state.deckOverrides[card.id];
+  return (typeof ov === 'string' && deckById(ov)) ? ov : (card.deck || 'mine');
+}
+function deckNameOf(card){
+  const d = deckById(deckOf(card));
+  return d ? d.name : (card && card.deckName) || '';
+}
+/* 书架上应该出现哪些书：内置 7 本 + 已安装的词库包 + 有内容时的「我的导入」；v2.2 D：按 deckOrder 排序，未列入的排后面 */
 function visibleDecks(){
-  return DECKS.filter(d => {
-    if(d.id === 'mine') return allCache.some(c => c.deck === 'mine');
+  const list = DECKS.filter(d => {
+    if(d.id === 'mine') return allCache.some(c => deckOf(c) === 'mine');
     if(d.id === 'cet4-full') return packInstalled('cet4-full');
     return true;
   });
+  const order = Array.isArray(state.deckOrder) ? state.deckOrder : [];
+  if(order.length){
+    const pos = id => { const i = order.indexOf(id); return i < 0 ? 999 : i; };
+    list.sort((a, b) => pos(a.id) - pos(b.id));
+  }
+  return list;
+}
+function currentDeckOrder(){
+  const ids = visibleDecks().map(d => d.id);
+  DECKS.forEach(d => { if(!ids.includes(d.id)) ids.push(d.id); });
+  return ids;
+}
+function moveDeck(deckId, dir){
+  const vis = visibleDecks().map(d => d.id);
+  const i = vis.indexOf(deckId), j = i + dir;
+  if(i < 0 || j < 0 || j >= vis.length) return;
+  const swapped = vis.slice();
+  [swapped[i], swapped[j]] = [swapped[j], swapped[i]];
+  DECKS.forEach(d => { if(!swapped.includes(d.id)) swapped.push(d.id); });
+  state.deckOrder = swapped.slice(0, 9);
+  save();
+  if($('#deck-grid')) renderShelf();
+  const nextBtn = $(`#deck-grid [data-deck-id="${deckId}"][data-deck-move="${dir < 0 ? 'up' : 'down'}"]`);
+  if(nextBtn && !nextBtn.disabled){ try{ nextBtn.focus({ preventScroll: true }); }catch(e){} }
 }
 /* 触屏设备（手机 / 平板）判定：用来把「空格 / ← →」的键盘提示换成触屏文案 */
 function isCoarsePointer(){
@@ -197,8 +232,9 @@ const STOP = new Set(('the a an and or of to in on at for with from by as is are
 const DEFAULT_LOOK = { skin:'paper', accentColor:'vermilion', wordFont:'serif', fontScale:'md', motion:'flip', radius:'soft', home:'leap' };
 const DEFAULT_STATE = {
   version: 2,
-  settings: { dailyNew: 60, dailyReviewCap: 120, accent: 'us', autoSpeak: true, reviewStyle: 'card', mixReview: false, speechSource: 'auto', voiceURI: '', ctxHint: 'l2', onlineLookup: true, look: Object.assign({}, DEFAULT_LOOK) },
-  progress: {}, stats: {}, custom: [], mnemonics: {}, contexts: {}, lookups: {}, goal: null, planStart: null, wrongToday: null, onboarded: false, packs: {}
+  settings: { dailyNew: 60, dailyReviewCap: 120, accent: 'us', autoSpeak: true, reviewStyle: 'card', mixReview: false, speechSource: 'auto', voiceURI: '', ctxHint: 'l2', onlineLookup: true, studyOrder: 'sequential', look: Object.assign({}, DEFAULT_LOOK) },
+  progress: {}, stats: {}, custom: [], mnemonics: {}, contexts: {}, lookups: {}, goal: null, planStart: null, wrongToday: null, onboarded: false, packs: {},
+  deckOrder: [], deckOverrides: {}
 };
 
 /* ---------- 数据清洗：从 localStorage / 备份文件读入的数据都先过一遍 ---------- */
@@ -279,6 +315,7 @@ function sanitizeState(raw){
   st.voiceURI = str(s.voiceURI, 200);
   st.ctxHint = pick(s.ctxHint, ['l1','l2','l3'], 'l2');
   st.onlineLookup = s.onlineLookup !== false;
+  st.studyOrder = pick(s.studyOrder, ['sequential','shuffled'], 'sequential');
   const lk = isObj(s.look) ? s.look : {};
   st.look = {
     skin: pick(lk.skin, LOOK_KEYS.skin, s.theme === 'dark' ? 'night' : DEFAULT_LOOK.skin),
@@ -296,6 +333,38 @@ function sanitizeState(raw){
   /* v2.0：已安装的词库包（只认布尔 true） */
   out.packs = {};
   if(isObj(raw.packs)) Object.keys(raw.packs).forEach(k => { if(ID_RE.test(k) && raw.packs[k] === true) out.packs[k] = true; });
+  /* v2.2 D：书架顺序白名单（已知 deck id、去重、最多 9 个；缺失的按默认顺序补齐，空数组 = 默认顺序） */
+  out.deckOrder = [];
+  if(Array.isArray(raw.deckOrder)){
+    const seenOrder = [];
+    raw.deckOrder.forEach(x => {
+      if(typeof x === 'string' && deckById(x) && !seenOrder.includes(x) && seenOrder.length < 9) seenOrder.push(x);
+    });
+    if(seenOrder.length){
+      DECKS.forEach(d => { if(!seenOrder.includes(d.id) && seenOrder.length < 9) seenOrder.push(d.id); });
+      out.deckOrder = seenOrder;
+    }
+  }
+  /* v2.2 E：词条跨书移动覆盖表（key 必须存在于全库：内置 + 词库包 + 自定义；deck 必须是有效书架 id） */
+  out.deckOverrides = {};
+  if(isObj(raw.deckOverrides)){
+    const knownDeckIds = new Set(DECKS.map(d => d.id));
+    const cardDeckMap = new Map();
+    (DATA.cards || []).forEach(c => { if(c && c.id) cardDeckMap.set(c.id, c.deck || ''); });
+    if(PACK && Array.isArray(PACK.rows)){
+      PACK.rows.forEach(r => {
+        const w = String((r && r[0]) || '');
+        if(w) cardDeckMap.set('c4_' + w.toLowerCase().replace(/[^a-z0-9]/g, ''), (PACK.meta && PACK.meta.id) || 'cet4-full');
+      });
+    }
+    out.custom.forEach(c => { cardDeckMap.set(c.id, 'mine'); });
+    Object.keys(raw.deckOverrides).forEach(k => {
+      const v = raw.deckOverrides[k];
+      if(!ID_RE.test(k) || !knownDeckIds.has(v) || !cardDeckMap.has(k)) return;
+      if(v === cardDeckMap.get(k)) return;   /* 和原书架相同的不必存覆盖项 */
+      out.deckOverrides[k] = v;
+    });
+  }
   if(isObj(raw.mnemonics)){
     Object.keys(raw.mnemonics).forEach(k => {
       const v = raw.mnemonics[k];
@@ -495,8 +564,9 @@ function rebuildIndex(){
       }else if(!lookup.has(key)) lookup.set(key, c);
       allCache.push(c);
       cardMap.set(c.id, c);
-      perDeck[c.deck] = (perDeck[c.deck] || 0) + 1;
-      deckIndex.set(c.id, perDeck[c.deck] - 1);
+      const dk = deckOf(c);
+      perDeck[dk] = (perDeck[dk] || 0) + 1;
+      deckIndex.set(c.id, perDeck[dk] - 1);
     }catch(e){ /* 单条坏数据直接跳过，不影响其他词 */ }
   };
   (DATA.cards || []).forEach(add);
@@ -679,7 +749,7 @@ function planPool(p){
   let out = [];
   (p.ranges || []).forEach(r => {
     if(typeof r === 'string') return;
-    const cards = allCache.filter(c => c.deck === r.deck);
+    const cards = allCache.filter(c => deckOf(c) === r.deck);
     const a = Math.floor(r.a * cards.length);
     const b = Math.ceil(r.b * cards.length);
     out.push(...cards.slice(a, b));
@@ -763,6 +833,12 @@ function renderHome(){
   }
 }
 
+/* v2.2 F：首页「开始学习」旁标出当前学习顺序（设置 → 学习顺序） */
+function studyOrderTagHTML(){
+  const shuffled = state.settings.studyOrder === 'shuffled';
+  return `<span class="study-order-tag ${shuffled ? 'shuffled' : ''}" id="study-order-tag" title="当前学习顺序：${shuffled ? '乱序' : '顺序'}（可在设置里修改）"><i aria-hidden="true">${shuffled ? '⇄' : '↓'}</i>${shuffled ? '乱序' : '顺序'}</span>`;
+}
+
 /* 今日一页：日期行 + 一句话 + 刻度词径 + 一个主动作 */
 function heroLeapHTML(o){
   const now = new Date();
@@ -795,6 +871,7 @@ function heroLeapHTML(o){
       </div>
       <div class="today-actions">
         <button class="btn primary lg" id="btn-new">${o.dailyGoal === 0 || o.t.new >= o.goal ? '继续加练' : (o.t.new > 0 ? '继续学习' : '开始学习')} ${ICO.arrow}</button>
+        ${studyOrderTagHTML()}
         <button class="btn ghost lg" id="btn-review">复习${o.due ? ' <span class="btn-badge">' + o.due + '</span>' : ''}</button>
         <span class="today-note"><span class="hint-kbd">每组 ${GROUP_SIZE} 个 · 空格翻卡 · ← → 判定</span><span class="hint-touch">每组 ${GROUP_SIZE} 个 · 点卡片翻面 · 点下方按钮判定</span></span>
       </div>
@@ -812,6 +889,7 @@ function heroClassicHTML(o){
         <p class="hero-sub">今天已完成 <b>${o.t.new}</b> 个新词，<b>${o.due}</b> 个词等待复习</p>
         <div class="hero-actions">
           <button class="btn primary lg" id="btn-new">${o.dailyGoal === 0 || o.t.new >= o.goal ? '继续加练' : (o.t.new > 0 ? '继续学习' : '开始学习')} ${ICO.arrow}</button>
+          ${studyOrderTagHTML()}
           <button class="btn ghost lg" id="btn-review">开始复习 ${o.due ? '<span class="btn-badge">' + o.due + '</span>' : ''}</button>
         </div>
         ${o.wrongToday ? `<button class="retry-strip" data-retry>今天有 <b>${o.wrongToday}</b> 个没记住的词 · 再练一遍 ${ICO.arrow}</button>` : ''}
@@ -857,7 +935,7 @@ function renderTodayCtx(){
         <button class="link-btn" data-go-reader>读一段短文摘生词 →</button>
       </div>
       <p class="tc-sentence">${ctxClozeHTML(pick.s, pick.card.w)}</p>
-      <div class="tc-src">— ${esc(pick.src)}${pick.card.deckName ? ' · ' + esc(pick.card.deckName) : ''}</div>
+      <div class="tc-src">— ${esc(pick.src)}${deckNameOf(pick.card) ? ' · ' + esc(deckNameOf(pick.card)) : ''}</div>
       <div class="tc-foot">
         <span class="tiny">句子是窝，词是飞出去的鸟。先读原句，想想空格里是谁。</span>
         <button class="btn soft sm" id="today-ctx-go">把词填回去 ${ICO.arrow}</button>
@@ -882,7 +960,7 @@ const NEST_BOOKEND = '<svg viewBox="0 0 40 32" aria-hidden="true" focusable="fal
 function renderShelf(){
   const decks = visibleDecks();
   const heights = [176, 152, 166, 142, 158, 182, 148, 162];
-  const maxN = Math.max(1, ...decks.map(d => allCache.filter(c => c.deck === d.id).length));
+  const maxN = Math.max(1, ...decks.map(d => allCache.filter(c => deckOf(c) === d.id).length));
   /* B2：归巢架 —— 已学单词按数量停在树枝上（最多画 18 只，其余折成 +N） */
   const seenTotal = allCache.filter(c => seen(c.id)).length;
   const NB_MAX = 18;
@@ -900,15 +978,22 @@ function renderShelf(){
     <div class="nb-birds">${nbBirds}</div>
   </div>`;
   $('#deck-grid').innerHTML = nestBranch + `<div class="shelf">${decks.map((d, i) => {
-    const cards = allCache.filter(c => c.deck === d.id);
+    const cards = allCache.filter(c => deckOf(c) === d.id);
     const done = cards.filter(c => seen(c.id)).length;
     const p = cards.length ? Math.round(done / cards.length * 100) : 0;
-    const w = Math.round(46 + (cards.length / maxN) * 38);
-    return `<button class="spine ${d.id === 'mine' ? 'notebook' : ''}" data-deck-card="${d.id}" style="--spine:${d.color};--h:${heights[i % heights.length]}px;--w:${w}px" title="${d.name} · ${d.desc} · 已学 ${done}/${cards.length}" aria-label="${d.name}，${cards.length} 词，已学 ${done}">
-      <span class="spine-name">${d.name}</span>
-      <span class="spine-count">${done}<em>/${cards.length}</em></span>
-      <i class="spine-fill" style="height:${p}%"></i>
-    </button>`;
+    const w = Math.round(44 + 46 * Math.log10(1 + cards.length) / Math.log10(1 + maxN));
+    const canUp = i > 0, canDown = i < decks.length - 1;
+    return `<div class="spine-unit" data-deck-unit="${d.id}" style="--w:${w}px">
+      <div class="spine-moves" role="group" aria-label="${escAttr(d.name)} 排序">
+        <button type="button" class="spine-move" data-deck-move="up" data-deck-id="${d.id}" aria-label="把《${escAttr(d.name)}》上移" title="上移"${canUp ? '' : ' disabled'}>↑</button>
+        <button type="button" class="spine-move" data-deck-move="down" data-deck-id="${d.id}" aria-label="把《${escAttr(d.name)}》下移" title="下移"${canDown ? '' : ' disabled'}>↓</button>
+      </div>
+      <button class="spine ${d.id === 'mine' ? 'notebook' : ''}" data-deck-card="${d.id}" style="--spine:${d.color};--h:${heights[i % heights.length]}px;--w:${w}px" title="${d.name} · ${d.desc} · 已学 ${done}/${cards.length}" aria-label="${d.name}，${cards.length} 词，已学 ${done}">
+        <span class="spine-name">${d.name}</span>
+        <span class="spine-count">${done}<em>/${cards.length}</em></span>
+        <i class="spine-fill" style="height:${p}%"></i>
+      </button>
+    </div>`;
   }).join('')}<i class="bookend" aria-hidden="true">${NEST_BOOKEND}</i></div><div class="shelf-plank" aria-hidden="true"></div>`;
 }
 
@@ -1077,7 +1162,7 @@ function startSession(mode, opts = {}){
       pool = [];
       opts.ranges.forEach(r => {
         if(typeof r === 'string') return;
-        const cards = allCache.filter(c => c.deck === r.deck);
+        const cards = allCache.filter(c => deckOf(c) === r.deck);
         const a = Math.floor(r.a * cards.length);
         const b = Math.ceil(r.b * cards.length);
         pool.push(...cards.slice(a, b));
@@ -1086,8 +1171,11 @@ function startSession(mode, opts = {}){
     }else{
       pool = allCache.filter(c => !seen(c.id));
     }
-    if(opts.deck && opts.deck !== 'all') pool = pool.filter(c => c.deck === opts.deck);
+    if(opts.deck && opts.deck !== 'all') pool = pool.filter(c => deckOf(c) === opts.deck);
     if(!pool.length){ toast('这个范围的新词已经学完了，去复习吧'); return; }
+    /* v2.2 F：乱序从当前筛选范围随机抽一组；计划按天分段 / planDay 必须保持顺序 */
+    const planLocked = !!(opts.ranges && opts.ranges.length) || !!opts.planDay;
+    if(state.settings.studyOrder === 'shuffled' && !planLocked) pool = shuffle(pool);
     const cap = (remaining > 0 && !opts.allowExtra) ? remaining : GROUP_SIZE;
     const limit = Math.max(1, Math.min(opts.limit || GROUP_SIZE, cap));
     let queue = pool.slice(0, limit);
@@ -1095,7 +1183,7 @@ function startSession(mode, opts = {}){
     if(state.settings.mixReview && !opts.noMix && !opts.ranges && !opts.planDay){
       const mixN = Math.max(1, Math.min(5, Math.round(limit * 0.2)));
       const ids = new Set(queue.map(c => c.id));
-      const due = dueCards().filter(c => !ids.has(c.id) && (!opts.deck || opts.deck === 'all' || c.deck === opts.deck)).slice(0, mixN);
+      const due = dueCards().filter(c => !ids.has(c.id) && (!opts.deck || opts.deck === 'all' || deckOf(c) === opts.deck)).slice(0, mixN);
       if(due.length){
         queue = interleaveQueue(queue.slice(0, Math.max(1, limit - due.length)), due);
       }
@@ -1109,7 +1197,7 @@ function startSession(mode, opts = {}){
     };
   }else if(mode === 'review'){
     let pool = dueCards();
-    if(opts.deck && opts.deck !== 'all') pool = pool.filter(c => c.deck === opts.deck);
+    if(opts.deck && opts.deck !== 'all') pool = pool.filter(c => deckOf(c) === opts.deck);
     if(!pool.length){ toast('复习已经清空啦，去学点新词吧'); return; }
     /* 每日复习闸门：积压再多也不会一次砸下来，避免断更后直接弃疗 */
     const cap = state.settings.dailyReviewCap;
@@ -1140,7 +1228,7 @@ function startSession(mode, opts = {}){
     };
   }else if(mode === 'retry'){
     let pool = todayWrongCards();
-    if(opts.deck && opts.deck !== 'all') pool = pool.filter(c => c.deck === opts.deck);
+    if(opts.deck && opts.deck !== 'all') pool = pool.filter(c => deckOf(c) === opts.deck);
     if(!pool.length){ toast('今天没有待重练的词了'); return; }
     session = {
       mode:'retry', queue:pool.slice(0, opts.limit || 60), idx:0, correct:0, wrong:0, wrongCards:[],
@@ -1178,7 +1266,7 @@ function flashHeader(){
   const s = session;
   const mastered = allCache.filter(c => statusOf(c.id) === 'mastered').length;
   const deckCounts = {};
-  allCache.forEach(c => { deckCounts[c.deck] = (deckCounts[c.deck] || 0) + 1; });
+  allCache.forEach(c => { const dk = deckOf(c); deckCounts[dk] = (deckCounts[dk] || 0) + 1; });
   const chips = [{ id:'all', name:'全部' }].concat(DECKS.filter(d => deckCounts[d.id]).map(d => ({ id:d.id, name:d.name })));
   return `
     <div class="flash-topline">
@@ -1328,7 +1416,7 @@ function flashCardHTML(card){
       <div class="flash-card ${s.flipped ? 'flipped' : ''}" id="flash-card" role="button" tabindex="0" aria-label="点击卡片翻面查看答案">
         <div class="flash-face flash-front${inCtx ? ' is-ctx' : ''}">
           ${frontDetail}
-          <div class="flash-deck-label">${inCtx ? '语境填空 · ' + esc(card.deckName) : esc(card.deckName) + ' · ' + typeLabel}</div>
+          <div class="flash-deck-label">${inCtx ? '语境填空 · ' + esc(deckNameOf(card)) : esc(deckNameOf(card)) + ' · ' + typeLabel}</div>
           ${frontMain}
         </div>
         <div class="flash-face flash-back">
@@ -1352,7 +1440,7 @@ function flashCardHTML(card){
       <button class="judge-btn hard" data-judge="hard" ${s.answered ? 'disabled' : ''}><b>有点模糊</b><span>短期再见</span></button>
       <button class="judge-btn yes" data-judge="yes" ${s.answered ? 'disabled' : ''}><b>记住了</b><span>拉长间隔</span></button>
     </div>
-    <div class="flash-note" id="flash-note">${s.answered ? '已记录，正在进入下一张…' : (s.flipped ? '看答案后，判断自己记没记住。' : '先自己回忆，再翻卡自测，比直接看答案记得久。')}</div>
+    <div class="flash-note" id="flash-note" aria-live="polite" role="status">${s.answered ? '已记录，正在进入下一张…' : (s.flipped ? '看答案后，判断自己记没记住。' : '先自己回忆，再翻卡自测，比直接看答案记得久。')}</div>
     ${undoState && undoState.session === s ? `<div class="undo-row"><button class="undo-btn" id="undo-judge" type="button">↩ 上一张点错了？撤销</button></div>` : ''}
     <div class="kbd-row" id="kbd-row">${kbd}</div>`;
 }
@@ -1522,7 +1610,7 @@ function renderStudy(){
   const spellLetters = (spellWord.match(/[A-Za-z]/g) || []).length;
 
   const meta = [
-    `<span class="chip deck">${esc(card.deckName)}</span>`,
+    `<span class="chip deck">${esc(deckNameOf(card))}</span>`,
     isPhrase ? '<span class="chip">短语 / 表达</span>' : '',
     card.star ? '<span class="chip star">★ 写作必备</span>' : '',
     q.mode === 'listen' ? '' : (card.scene ? `<span class="chip">${esc(card.scene)}</span>` : '')
@@ -1719,8 +1807,14 @@ function renderResult(){
   }
   const total = s.queue.length;
   const hardN = s.hard || 0;
-  /* N3：正确率只看「记住了」；模糊、没记住都不算对 */
+  /* N3：正确率只看「记住了」；模糊、没记住都不算对
+     v2.2 A2：全判「有点模糊」时（记住了=0 且 还没记住=0）不显示 0% 正确率，第四格改「掌握率」= (记住了+有点模糊)/总数，并保留正确率 — */
   const acc = total ? Math.round(s.correct / total * 100) : 0;
+  const allHazy = total > 0 && s.correct === 0 && s.wrong === 0;
+  const mastery = total ? Math.round((s.correct + hardN) / total * 100) : 0;
+  const fourthStat = allHazy
+    ? `<div><b>${mastery}%</b><span>掌握率</span><em class="rs-alt">正确率 —</em></div>`
+    : `<div><b>${acc}%</b><span>正确率</span></div>`;
   const dailyDone = todayStats().new >= effectiveDailyNew();
   const due = dueCards().length;
 
@@ -1778,11 +1872,11 @@ function renderResult(){
       <h2>${resultTitle}</h2>
       <p class="result-nest">今天有 <b>${homedToday}</b> 个词归巢了</p>
       <p>${msg}</p>
-      <div class="result-stats four">
+      <div class="result-stats four" aria-live="polite" role="status">
         <div><b>${s.correct}</b><span>记住了</span></div>
         <div><b>${hardN}</b><span>有点模糊</span></div>
         <div><b>${s.wrong}</b><span>还没记住</span></div>
-        <div><b>${acc}%</b><span>正确率</span></div>
+        ${fourthStat}
       </div>
       ${wrongList}
       <div class="result-actions">
@@ -1848,7 +1942,7 @@ function renderLibrary(){
     if(c.star) counts.star++;
   });
   const deckCounts = {};
-  allCache.forEach(c => { deckCounts[c.deck] = (deckCounts[c.deck] || 0) + 1; });
+  allCache.forEach(c => { const dk = deckOf(c); deckCounts[dk] = (deckCounts[dk] || 0) + 1; });
 
   const statusChips = [
     ['all','全部',counts.all], ['new','未学',counts.new], ['learning','学习中',counts.learning],
@@ -1918,7 +2012,7 @@ function renderLibrary(){
 function filteredCards(){
   const q = lib.q.trim().toLowerCase();
   let list = allCache.filter(c => {
-    if(lib.deck !== 'all' && c.deck !== lib.deck) return false;
+    if(lib.deck !== 'all' && deckOf(c) !== lib.deck) return false;
     if(lib.letter !== 'all' && letterOf(c) !== lib.letter) return false;
     if(lib.status !== 'all'){
       if(lib.status === 'wrong'){ if(!((state.progress[c.id]?.wrong || 0) > 0)) return false; }
@@ -1926,7 +2020,7 @@ function filteredCards(){
       else if(statusOf(c.id) !== lib.status) return false;
     }
     if(q){
-      const hay = (c.w + ' ' + c.cn + ' ' + (c.note || '') + ' ' + (c.defs || []).join(' ') + ' ' + (c.deckName || '') + ' ' + (c.scene || '')).toLowerCase();
+      const hay = (c.w + ' ' + c.cn + ' ' + (c.note || '') + ' ' + (c.defs || []).join(' ') + ' ' + deckNameOf(c) + ' ' + (c.scene || '')).toLowerCase();
       if(!hay.includes(q)) return false;
     }
     return true;
@@ -1971,7 +2065,7 @@ function cardRowHTML(c){
     </div>
     <div class="lc-cn">${esc(c.cn)}</div>
     <div class="lc-foot">
-      <span class="lc-deck">${esc(c.deckName)}${p.self === 'again' ? ' · 待巩固' : ''}</span>
+      <span class="lc-deck">${esc(deckNameOf(c))}${p.self === 'again' ? ' · 待巩固' : ''}</span>
       <button class="mini-speak lc-speak" data-say="${escAttr(c.w)}" aria-label="发音">${ICO.speak}</button>
     </div>
   </div>`;
@@ -2004,6 +2098,29 @@ function openDetail(id){
   const acc = totalAns ? Math.round((p.right || 0) / totalAns * 100) : 0;
   const mnemonic = state.mnemonics[id] || '';
   const ctx = ctxOf(id);
+  /* v2.2 E：所有词条都能移到书架上的另一本书（覆盖表，不改源数据）；跨书移动不影响按 id 存的进度 */
+  const curDeck = deckOf(c);
+  const origDeck = c.deck || 'mine';
+  const movedDeck = curDeck !== origDeck;
+  const curDeckMeta = deckById(curDeck);
+  const origDeckMeta = deckById(origDeck);
+  const curDeckName = curDeckMeta ? curDeckMeta.name : (c.deckName || '');
+  const origDeckName = origDeckMeta ? origDeckMeta.name : origDeck;
+  const moveTargets = visibleDecks().filter(d => d.id !== curDeck);
+  const deckMoveHTML = `<div class="deck-move-box">
+    <div class="deck-move-head">
+      <span class="label" style="margin:0">所属书架</span>
+      <span class="tiny">${esc(curDeckName)}${movedDeck ? ' · 原书架：' + esc(origDeckName) : ''}</span>
+    </div>
+    <div class="deck-move-row">
+      <select class="voice-select deck-select" id="detail-deck-move" aria-label="移到书架上的另一本书">
+        <option value="">移到书架上的另一本书…</option>
+        ${movedDeck ? `<option value="__orig">移回原书架（${escAttr(origDeckName)}）</option>` : ''}
+        ${moveTargets.map(d => `<option value="${escAttr(d.id)}">${esc(d.name)}</option>`).join('')}
+      </select>
+      ${movedDeck ? `<button class="btn ghost sm" data-act="deck-reset" data-id="${escAttr(c.id)}">移回原书架</button>` : ''}
+    </div>
+  </div>`;
 
   openModal(`
     <div class="modal-head">
@@ -2019,12 +2136,13 @@ function openDetail(id){
       <button class="modal-close" data-close aria-label="关闭">${ICO.x}</button>
     </div>
     <div class="word-meta">
-      <span class="chip deck">${esc(c.deckName)}</span>
+      <span class="chip deck">${esc(deckNameOf(c))}</span>
       ${c.type === 'phrase' ? '<span class="chip">短语 / 表达</span>' : ''}
       ${c.star ? '<span class="chip star">★ 写作必备</span>' : ''}
       ${c.scene ? `<span class="chip">${esc(c.scene)}</span>` : ''}
       <span class="chip ${st}"${st === 'mastered' ? ` title="${MASTERED_TIP}"` : ''}>${statusName(st)}</span>
     </div>
+    ${deckMoveHTML}
     <div class="detail-grid">
       <div>
         <div class="label">释义</div>
@@ -2078,6 +2196,20 @@ function openDetail(id){
 
   $$('[data-say]', $('#modal-root')).forEach(btn => btn.addEventListener('click', e => { e.stopPropagation(); speak(btn.dataset.say, btn); }));
   $$('[data-act]', $('#modal-root')).forEach(btn => btn.addEventListener('click', () => detailAction(btn.dataset.act, btn.dataset.id)));
+  const deckSel = $('#detail-deck-move');
+  if(deckSel) deckSel.addEventListener('change', () => {
+    const val = deckSel.value;
+    if(!val) return;
+    state.deckOverrides = state.deckOverrides || {};
+    if(val === '__orig') delete state.deckOverrides[c.id];
+    else state.deckOverrides[c.id] = val;
+    save();
+    rebuildIndex();
+    refreshAfterProgress();
+    openDetail(c.id);
+    const dm = deckById(deckOf(c));
+    toast(val === '__orig' ? '已移回原书架「' + origDeckName + '」' : '已移到「' + (dm ? dm.name : val) + '」');
+  });
   hydrateMedia($('#modal-root'));
 }
 
@@ -2099,6 +2231,12 @@ function detailAction(act, id){
     confirmModal('重置这个词的学习进度？', '会清除它的复习记录和正确率统计。', () => {
       delete state.progress[id]; save(); closeModal(); toast('进度已重置'); refreshAfterProgress();
     });
+  }else if(act === 'deck-reset'){
+    state.deckOverrides = state.deckOverrides || {};
+    const orig = deckById(c.deck);
+    delete state.deckOverrides[id];
+    save(); rebuildIndex(); refreshAfterProgress(); openDetail(id);
+    toast('已移回原书架' + (orig ? '「' + orig.name + '」' : ''));
   }else if(act === 'edit'){
     editCard(id);
   }else if(act === 'mnemonic'){
@@ -2115,6 +2253,7 @@ function detailAction(act, id){
       state.custom = state.custom.filter(x => x.id !== id);
       delete state.progress[id];
       delete state.mnemonics[id];
+      if(state.deckOverrides) delete state.deckOverrides[id];
       save(); rebuildIndex(); closeModal(); toast('已删除'); refreshAfterProgress();
     });
   }
@@ -2843,7 +2982,7 @@ function packInstallRowHTML(){
   const p = packMeta();
   if(!p) return '';
   const on = packInstalled(p.id);
-  const learned = on ? allCache.filter(c => c.deck === p.id && seen(c.id)).length : 0;
+  const learned = on ? allCache.filter(c => deckOf(c) === p.id && seen(c.id)).length : 0;
   return `<div class="setting-row pack-row" id="pack-row">
     <div class="setting-info"><b>CET-4 大纲词库包</b><span>${p.count} 个四级大纲词，已排除高频词表里已有的词；带音标、词性和中文释义（开源词典 ECDICT · MIT），不含例句。${on ? `已安装到书架，已学 ${learned} / ${p.count}。` : '安装后书架上多一本「四级大纲词」，可单独筛选学习；全程本机完成，不联网。'}</span></div>
     ${on
@@ -2935,12 +3074,20 @@ function renderSettings(){
         ${segHTML('reviewStyle', [['card','翻卡'],['en2cn','看词选义'],['cn2en','看义选词'],['listen','听音辨词'],['spell','拼写']], s.reviewStyle)}
       </div>
       <div class="setting-row">
+        <div class="setting-info"><b>学习顺序</b><span>乱序从当前筛选范围里随机抽取一组；计划里按天分段（第几天学哪批）仍保持顺序。</span></div>
+        ${segHTML('studyOrder', [['sequential','顺序'],['shuffled','乱序']], s.studyOrder)}
+      </div>
+      <div class="setting-row">
         <div class="setting-info"><b>交错练习</b><span>每组新词里混入约两成到期旧词（3–5 个）。新词和旧词交替出现，比一次只背一类更容易分辨、记得更久；只影响「今日新词」，不影响计划里的分批。</span></div>
         <button class="switch ${s.mixReview ? 'on' : ''}" data-toggle="mixReview" role="switch" aria-checked="${!!s.mixReview}" aria-label="交错练习"></button>
       </div>
     </div>
 
     <div class="settings-card">
+      <div class="setting-row">
+        <div class="setting-info"><b>书架顺序</b><span>首页书架上每本书的顶部有 ↑ ↓ 小按钮，可移动位置把常看的书放到前面。</span></div>
+        <button class="btn ghost sm" data-act="reset-deck-order">恢复书架默认顺序</button>
+      </div>
       <div class="setting-row">
         <div class="setting-info"><b>导出学习备份</b><span>把进度、统计和自定义词存成 JSON，换电脑也能恢复。</span></div>
         <button class="btn ghost sm" data-act="export">导出</button>
@@ -2979,6 +3126,13 @@ function renderSettings(){
     if(act === 'goal') openGoalModal();
     if(act === 'install-pack') installPack();
     if(act === 'uninstall-pack') uninstallPack();
+    if(act === 'reset-deck-order'){
+      state.deckOrder = [];
+      save();
+      refreshAfterProgress();
+      renderSettings();
+      toast('已恢复书架默认顺序');
+    }
     if(act === 'test-voice') testVoice(b);
     if(act === 'reset-all') confirmModal('清空全部学习进度？', '词库和自定义词会保留，只重置学习记录与统计。此操作不可撤销。', () => {
       state.progress = {}; state.stats = {}; state.planStart = null; if(state.goal) state.goal.base = 0; save(); refreshAfterProgress(); renderSettings(); toast('学习进度已清空');
@@ -2999,10 +3153,11 @@ function setSetting(key, value){
   if(key === 'voiceURI') value = String(value || '').slice(0, 200);
   if(key === 'ctxHint') value = pick(value, ['l1','l2','l3'], 'l2');
   if(key === 'onlineLookup') value = !!value;
+  if(key === 'studyOrder') value = pick(value, ['sequential','shuffled'], 'sequential');
   state.settings[key] = value;
   save();
   renderSettings();
-  if(key === 'dailyNew' || key === 'reviewStyle') renderHome();
+  if(key === 'dailyNew' || key === 'reviewStyle' || key === 'studyOrder') renderHome();
   if(key === 'accent' || key === 'voiceURI') speak('achieve', null, { preview: true, tts: true });
   else if(key === 'speechSource') speak('achieve', null, { preview: true });
 }
@@ -3076,7 +3231,7 @@ function exportBackup(){
   a.href = url; a.download = '词巢备份-' + todayKey() + '.json';
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast('备份已导出');
+  toast('备份已导出（不含截图/录音片段）');
 }
 
 function importBackupFile(file, done){
@@ -3954,6 +4109,15 @@ function bindGlobal(){
   document.addEventListener('click', e => {
     const viewBtn = e.target.closest('[data-view]');
     if(viewBtn){ go(viewBtn.dataset.view); return; }
+    /* v2.2 D：书脊上移/下移小按钮（不触发进入词库） */
+    const deckMove = e.target.closest('[data-deck-move]');
+    if(deckMove){
+      e.preventDefault();
+      e.stopPropagation();
+      if(deckMove.disabled) return;
+      moveDeck(deckMove.dataset.deckId, deckMove.dataset.deckMove === 'up' ? -1 : 1);
+      return;
+    }
     const deckCard = e.target.closest('[data-deck-card]');
     if(deckCard){
       lib.deck = deckCard.dataset.deckCard; lib.status = 'all'; lib.letter = 'all'; lib.sort = 'az'; lib.limit = 60; lib.q = '';
@@ -4029,6 +4193,19 @@ function bindGlobal(){
   $('#quiz-start').addEventListener('click', () => startSession('quiz', { mode:quizCfg.mode, count:quizCfg.count }));
 
   document.addEventListener('keydown', e => {
+    /* v2.2 A3：弹窗最小焦点陷阱 —— Tab 在弹窗内循环，不跑到背景页面 */
+    if(e.key === 'Tab' && isModalOpen()){
+      const root = $('#modal-root');
+      const list = $$('a[href], button:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])', root)
+        .filter(el => el.offsetWidth > 0 || el.offsetHeight > 0);
+      if(!list.length){ e.preventDefault(); return; }
+      const first = list[0], last = list[list.length - 1];
+      const active = document.activeElement;
+      if(!root.contains(active)){ e.preventDefault(); (e.shiftKey ? last : first).focus(); return; }
+      if(e.shiftKey && active === first){ e.preventDefault(); last.focus(); }
+      else if(!e.shiftKey && active === last){ e.preventDefault(); first.focus(); }
+      return;
+    }
     if(e.key === 'Escape'){
       if(isModalOpen()){ if(!modalLocked) closeModal(); return; }
       if($('#style-pop-root').innerHTML){ toggleStylePop(false); return; }

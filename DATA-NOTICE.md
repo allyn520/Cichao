@@ -23,13 +23,13 @@
 | 90 条 ECDICT 未收录的短语 | 中文短译沿用自有词表的 4–8 字短译，词性 `phr.`，音标留空 | 自有整理 |
 | 2 条斜杠词（`barely / hardly`、`flat / apartment`） | 分别取 ECDICT 的 barely / apartment 行 | ECDICT · MIT |
 | 4 个 ECDICT 音标为空的核心词（workplace / utilities / roommate / check-in） | 项目自写通用音标 | 自有编写 |
-
-说明：多词短语中有 201 条在 ECDICT 中没有音标（其中 90 条为上面自有短译、其余 111 条保留 ECDICT 释义、音标留空）；540 条词条带音标。
 | 双语例句（每个词条 1 句英文 + 中文翻译） | **项目自编**，见 `_build/own_ex_01.json` … `own_ex_08.json` | 自有编写，随项目 MIT |
 | 高频搭配 / 用法提示（`note`） | **项目自编**（短搭配与语法提示，不在任何第三方词典缓存中） | 自有编写，随项目 MIT |
 | 场景标签（star / scene / theme / deck） | 自有整理 | 自有整理 |
 | CET-4 大纲词库包（3371 词） | ECDICT（MIT）筛选、清洗 | ECDICT · MIT |
 | 应用代码、界面、复习算法 | 本仓库作者 | MIT |
+
+说明：多词短语中有 201 条在 ECDICT 中没有音标（其中 90 条为上面自有短译、其余 111 条保留 ECDICT 释义、音标留空）；540 条词条带音标。
 
 说明：
 

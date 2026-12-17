@@ -46,15 +46,121 @@ def forms_from_exchange(exchange):
     return out
 
 
-def en_def(defn):
+# A1（v2.2）：同形异义 / WordNet 首义与中文主词性不一致的手写英文释义（宁缺勿错，不用机器猜）
+MANUAL_EN = {
+    'acquire': 'gain or obtain something through effort or experience',
+    'apply': 'put into practical use; make a formal request',
+    'concentrate': 'a concentrated substance; to focus attention or bring together',
+    'contain': 'have or hold within; include',
+    'convince': 'cause someone to believe firmly that something is true',
+    'demonstrate': 'show or prove clearly; give a practical exhibition',
+    'discuss': 'talk about a subject with others; examine in detail',
+    'engage': 'take part in; occupy or attract someone\'s attention; hire',
+    'ensure': 'make certain that something happens or is the case',
+    'exchange': 'the act of giving one thing and receiving another in return; trade',
+    'extend': 'make longer or larger; stretch out in space or time',
+    'inspire': 'fill someone with the desire or confidence to do something; give rise to a feeling or idea',
+    'involve': 'include as a necessary part; cause to participate',
+    'maintain': 'keep in good condition or at the same level; continue to have or assert',
+    'occur': 'happen or take place; come to mind',
+    'realize': 'become aware of; achieve or make real',
+    'reflect': 'throw back light or images; show or express; think deeply',
+    'respond': 'give an answer or reaction to something',
+    'reveal': 'make something known or visible that was hidden',
+    'transform': 'change the form, appearance, or nature of something',
+    'agenda': 'a list of items to be discussed at a meeting',
+    'background': 'the circumstances or situation surrounding something; a person\'s experience and history',
+    'competition': 'the act of competing; a contest for superiority',
+    'conclusion': 'a judgment reached after reasoning; the end or close of something',
+    'curious': 'eager to learn or know about something; strange or unusual',
+    'discipline': 'training that enforces order; a field of study',
+    'effect': 'a change or result produced by an action; an impression',
+    'element': 'a part or component of something; a basic chemical substance',
+    'exception': 'a person or thing not included in a general rule or statement',
+    'function': 'the purpose or role of something; a mathematical relation',
+    'performance': 'the way in which someone or something performs; a public presentation or show',
+    'solution': 'an answer to a problem; a liquid mixture in which a substance is dissolved',
+    'strategy': 'a plan of action designed to achieve a long-term goal',
+    'stress': 'pressure or tension; special emphasis; a feeling of worry',
+    'value': 'worth, importance, or usefulness; a numerical amount',
+    'active': 'engaged in action or activity; currently functioning or in effect',
+    'anxious': 'worried or nervous about something; eager',
+    'current': 'happening or existing now; a flow of water, air, or electricity',
+    'domestic': 'relating to the home or family; relating to one\'s own country',
+    'external': 'relating to the outside; coming from outside',
+    'moral': 'concerned with right and wrong; a lesson about right behavior',
+    'primary': 'most important or main; first in order or development',
+    'promotion': 'the act of moving to a higher position or rank; activities that advertise something',
+    'reservation': 'an arrangement to keep a room, seat, or table; a doubt or qualification',
+    'task': 'a piece of work to be done or undertaken',
+    'raise': 'increase in amount, level, or salary; to lift or increase',
+    'recommend': 'suggest that someone or something is suitable for a purpose',
+    'amount': 'a quantity of something; the total sum',
+    'prescription': 'a doctor\'s written order for medicine; the act of prescribing',
+    'reject': 'a person or thing that is rejected; to refuse to accept or acknowledge',
+    'frequent': 'happening or occurring often',
+    'affect': 'have an effect on; influence',
+}
+
+POS_GROUP = {'n': 'n', 'v': 'v', 'a': 'adj', 'adj': 'adj', 's': 'adj', 'r': 'adv', 'adv': 'adv', 'ad': 'adv'}
+
+
+def wanted_pos_group(pos):
+    p = (pos or '').strip().lower()
+    if p == 'n.':
+        return 'n'
+    if p in ('v.', 'vt.', 'vi.'):
+        return 'v'
+    if p in ('adj.', 'a.'):
+        return 'adj'
+    if p in ('adv.', 'ad.'):
+        return 'adv'
+    return ''
+
+
+def parse_definition_lines(defn):
+    """把 ECDICT 的 WordNet 释义按行拆成 (词性组, 正文)；兼容 v. / v / a. / s 等前缀。"""
     lines = [x.strip() for x in (defn or '').replace('\\n', '\n').split('\n') if x.strip()]
-    if not lines:
+    out = []
+    for ln in lines:
+        m = re.match(r'^(n|v|adj|a|adv|r|s|ad|prep|conj|pron)\.?\s+(.+)$', ln)
+        if m:
+            out.append((POS_GROUP.get(m.group(1).lower(), m.group(1).lower()), m.group(2).strip()))
+        else:
+            out.append(('', ln))
+    return out
+
+
+def en_def(defn, pos='', word=''):
+    """A1（v2.2）：不保留 EN: 前缀和孤立词性字母；优先选与中文主词性一致的释义，黑板词用手写。"""
+    key = (word or '').strip().lower()
+    if key in MANUAL_EN:
+        return MANUAL_EN[key]
+    parsed = parse_definition_lines(defn)
+    if not parsed:
         return ''
-    txt = lines[0]
-    txt = re.sub(r'^(n|v|a|r|s|ad|prep|conj)\.\s*', '', txt)
+    want = wanted_pos_group(pos)
+    cand = [text for g, text in parsed if want and g == want]
+    txt = cand[0] if cand else parsed[0][1]
+    txt = re.sub(r'^[Ee][Nn]:\s*', '', txt).strip()
+    txt = re.sub(r'^[anvrs]\s+', '', txt).strip()
     if len(txt) > 150:
         txt = txt[:148] + '…'
-    return 'EN: ' + txt
+    return txt
+
+
+def extra_defs(cn, pos, extras):
+    """A1：多义项只留一条与 cn 第一义项词性一致的中文补充；没有同词性的就回退 [cn]（详情页自动去重，不显示错词性义项）。"""
+    if not extras:
+        return []
+    if len(extras) > 1:
+        want = (pos or '').strip().lower()
+        for d in extras:
+            m = re.match(r'^([A-Za-z]{1,5}\.)\s+', d)
+            if m and m.group(1).lower() == want:
+                return [d]
+        return [cn]
+    return [extras[0]]
 
 
 def main():
@@ -96,14 +202,14 @@ def main():
             cn, pos, extras = build_cn(kept or raw_lines)
             if not cn:
                 # 极少数 ECDICT 行没有中文，退回英文释义
-                cn = en_def(row.get('definition')).replace('EN: ', '') or w_raw
+                cn = en_def(row.get('definition'), pos, w_raw) or w_raw
                 pos = pos or ''
                 extras = []
                 stat['fallback_cn'] += 1
             ipa = norm_ipa2(row.get('phonetic')) or OWN_IPA.get(w, '')
-            defs = extras
+            defs = extra_defs(cn, pos, extras)
             if not defs:
-                ed = en_def(row.get('definition'))
+                ed = en_def(row.get('definition'), pos, w_raw)
                 defs = [ed] if ed else [((pos + ' ' + cn).strip())]
             forms = forms_from_exchange(row.get('exchange')) if c.get('type') == 'word' else []
             if c.get('type') == 'phrase' and not pos:
